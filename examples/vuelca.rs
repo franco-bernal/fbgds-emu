@@ -5,5 +5,5 @@ fn main() {
     n.cargar(std::fs::read(ruta).unwrap()).unwrap();
     
     for _ in 0..200 { n.cuadro(); }
-    std::fs::write("/tmp/claude-0/desarm/ram.bin", &n.sis.ram).unwrap();
+    std::fs::write("/tmp/ds-ram.bin", &n.sis.ram).unwrap();
 }
