@@ -69,7 +69,7 @@ impl Nds {
             Self::paso(&mut self.sis, &mut self.c9, 0);
         }
         for _ in 0..n7 {
-            if self.depurar && !self.c7.detenido && self.c7.pausa == 0 {
+            if self.depurar && !self.c7.detenido && self.c7.pausa == 0 && self.anillo7.back() != Some(&0x0c) {
                 self.anillo7.push_back(self.c7.r[15].wrapping_sub(if self.c7.cpsr & 0x20 != 0 { 4 } else { 8 }));
                 if self.anillo7.len() > 20000 { self.anillo7.pop_front(); }
             }

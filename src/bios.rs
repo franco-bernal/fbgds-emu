@@ -182,6 +182,23 @@ pub fn llamar<B: Bus>(b: &mut B, c: &mut Cpu, n: u8, es9: bool, flags_irq: u32, 
             escribir_bytes(b, d, &salida, n == 0x15);
             true
         }
+        // Solo ARM7: tablas de la BIOS usadas por el controlador de sonido.
+        // Seno: exacta (sen(i·π/64)·0x8000). Tono y volumen: aproximadas (no hay BIOS real); sin audio no afectan a nada visible.
+        0x1A if !es9 => {
+            let i = (c.r[0] & 0x1F) as f64;
+            c.r[0] = ((i * std::f64::consts::PI / 64.0).sin() * 32768.0).round().min(65535.0) as u32;
+            true
+        }
+        0x1B if !es9 => {
+            let i = (c.r[0].min(0x2FF)) as f64;
+            c.r[0] = ((2f64.powf(i / 768.0) - 1.0) * 65536.0).round().min(65535.0) as u32;
+            true
+        }
+        0x1C if !es9 => {
+            let i = c.r[0].min(0x2D3) as f64;
+            c.r[0] = (0x7F00 as f64 * (i / 723.0).powi(2)).round() as u32;
+            true
+        }
         _ => {
             if std::env::var("TRAZA_SWI").is_ok() {
                 eprintln!("SWI {:#x} no implementada (ARM{}) r0={:x} r1={:x}", n, if es9 { 9 } else { 7 }, c.r[0], c.r[1]);
