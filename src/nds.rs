@@ -21,13 +21,14 @@ pub struct Nds {
     pub lr_prev: u32,
     pub pc_prev: u32,
     pub parar_en: Option<u32>,
+    pub anillo7: std::collections::VecDeque<u32>,
     pub hist_r5: Vec<(u32, [u32; 16])>,
     pub parada: bool,
 }
 
 impl Nds {
     pub fn nuevo() -> Nds {
-        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, llamadas: Vec::new(), lr_prev: 0, pc_prev: 0, parar_en: None, hist_r5: Vec::new(), parada: false }
+        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, llamadas: Vec::new(), lr_prev: 0, pc_prev: 0, parar_en: None, anillo7: Default::default(), hist_r5: Vec::new(), parada: false }
     }
 
     pub fn cargar(&mut self, rom: Vec<u8>) -> Result<(), String> {
@@ -68,6 +69,10 @@ impl Nds {
             Self::paso(&mut self.sis, &mut self.c9, 0);
         }
         for _ in 0..n7 {
+            if self.depurar && !self.c7.detenido && self.c7.pausa == 0 {
+                self.anillo7.push_back(self.c7.r[15].wrapping_sub(if self.c7.cpsr & 0x20 != 0 { 4 } else { 8 }));
+                if self.anillo7.len() > 20000 { self.anillo7.pop_front(); }
+            }
             Self::paso(&mut self.sis, &mut self.c7, 1);
         }
     }

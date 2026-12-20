@@ -372,6 +372,7 @@ impl Sistema {
         }
         match self.fifo[otro].pop_front() {
             Some(v) => {
+                if std::env::var("TRAZA_FIFO").is_ok() { eprintln!("FIFO{} recibe {:08x}", if proc == 0 { 9 } else { 7 }, v); }
                 self.fifo_ultimo[proc] = v;
                 if self.fifo[otro].is_empty() && self.fifo_cnt[otro] & 4 != 0 {
                     self.pedir_irq(otro, IRQ_IPC_ENVIO_VACIO);
