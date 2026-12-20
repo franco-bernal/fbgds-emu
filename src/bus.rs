@@ -1,0 +1,15 @@
+//! Bus de memoria que ve un procesador. Cada procesador del DS (ARM9 y ARM7) tiene su propia vista del mapa de memoria.
+
+pub trait Bus {
+    fn leer8(&mut self, dir: u32) -> u8;
+    fn leer16(&mut self, dir: u32) -> u16;
+    fn leer32(&mut self, dir: u32) -> u32;
+    fn escribir8(&mut self, dir: u32, v: u8);
+    fn escribir16(&mut self, dir: u32, v: u16);
+    fn escribir32(&mut self, dir: u32, v: u32);
+    /// Coprocesador 15 (solo ARM9): lectura. `Some` si el bus lo atiende.
+    fn cp15_leer(&mut self, _cn: u32, _cm: u32, _op2: u32) -> u32 {
+        0
+    }
+    fn cp15_escribir(&mut self, _cn: u32, _cm: u32, _op2: u32, _v: u32) {}
+}
