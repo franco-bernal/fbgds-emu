@@ -7,4 +7,5 @@ fn main() {
     for _ in 0..400 { n.cuadro(); if n.parada { break; } }
     println!("cuadros={}", n.cuadros);
     std::fs::write("/tmp/ds-ram.bin", &n.sis.ram).unwrap();
+    std::fs::write("/tmp/ds-dtcm.bin", &n.sis.dtcm).unwrap();
 }

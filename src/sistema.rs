@@ -451,7 +451,7 @@ impl Bus for Bus9<'_> {
         if a >> 24 == 4 {
             return self.0.io_leer32(0, a);
         }
-        if a >> 24 == 2 {
+        if a >> 24 == 2 && !(self.0.dtcm_activa && a.wrapping_sub(self.0.dtcm_base) < 0x4000) {
             let i = (a as usize) & (RAM - 1);
             return u32::from_le_bytes([self.0.ram[i], self.0.ram[i + 1], self.0.ram[i + 2], self.0.ram[i + 3]]);
         }
@@ -476,7 +476,7 @@ impl Bus for Bus9<'_> {
         if a == vigilar() {
             eprintln!("ARM9 escribe32 {:08x} <- {:08x}", a, v);
         }
-        if a >> 24 == 2 {
+        if a >> 24 == 2 && !(self.0.dtcm_activa && a.wrapping_sub(self.0.dtcm_base) < 0x4000) {
             let i = (a as usize) & (RAM - 1);
             self.0.ram[i..i + 4].copy_from_slice(&v.to_le_bytes());
             return;
@@ -501,6 +501,7 @@ impl Bus for Bus9<'_> {
     }
     fn cp15_escribir(&mut self, cn: u32, cm: u32, op2: u32, v: u32) {
         let s = &mut *self.0;
+        if std::env::var("TRAZA_CP15").is_ok() { eprintln!("CP15 c{},c{},{} <- {:08x}", cn, cm, op2, v); }
         match (cn, cm, op2) {
             (1, 0, 0) => {
                 s.cp15_control = v;
