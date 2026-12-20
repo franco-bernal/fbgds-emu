@@ -154,7 +154,10 @@ impl Cpu {
 
     // ------------------------------------------------------------ ejecución
     /// SWI: entra en modo supervisor (vector 0x08). La BIOS de alto nivel se añadirá encima de esto.
-    fn swi<B: Bus>(&mut self, _b: &mut B, _n: u8) {
+    fn swi<B: Bus>(&mut self, b: &mut B, n: u8) {
+        if b.swi(self, n) {
+            return;
+        }
         let siguiente = self.r[15].wrapping_sub(if self.cpsr & 0x20 != 0 { 4 } else { 8 }).wrapping_add(if self.cpsr & 0x20 != 0 { 2 } else { 4 });
         self.entrar_excepcion(0x13, 0x08, siguiente, false);
         self.saltado = true;

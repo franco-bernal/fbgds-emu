@@ -1,0 +1,526 @@
+//! Estado compartido de la consola: memorias, registros de E/S, interrupciones, FIFO entre procesadores,
+//! temporizadores y DMA. Cada procesador lo ve a través de su propio bus (`Bus9` y `Bus7`).
+
+use crate::Bus;
+use std::collections::VecDeque;
+
+pub fn leer_io16(io: &[u8], off: usize) -> u16 {
+    io[off] as u16 | (io[off + 1] as u16) << 8
+}
+
+pub const RAM: usize = 4 << 20;
+pub const VRAM_TOTAL: usize = 0xA4000;
+
+#[derive(Clone, Copy, Default)]
+pub struct Temporizador {
+    pub contador: u16,
+    pub recarga: u16,
+    pub control: u16,
+    /// Resto de ciclos (en ciclos de bus) que aún no completan una cuenta.
+    pub resto: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Dma {
+    pub origen: u32,
+    pub destino: u32,
+    pub cuenta: u32,
+    pub control: u16,
+    pub origen_int: u32,
+    pub destino_int: u32,
+    pub cuenta_int: u32,
+}
+
+pub struct Sistema {
+    pub ram: Vec<u8>,
+    pub wram: Vec<u8>,
+    pub wram7: Vec<u8>,
+    pub itcm: Vec<u8>,
+    pub dtcm: Vec<u8>,
+    pub vram: Vec<u8>,
+    pub pal: Vec<u8>,
+    pub oam: Vec<u8>,
+    pub bios9: Vec<u8>,
+    pub bios7: Vec<u8>,
+    pub rom: Vec<u8>,
+    pub io9: Vec<u8>,
+    pub io7: Vec<u8>,
+    // CP15 (solo ARM9)
+    pub cp15_control: u32,
+    pub dtcm_base: u32,
+    pub dtcm_activa: bool,
+    pub itcm_activa: bool,
+    pub itcm_tam: u32,
+    pub dtcm_reg: u32,
+    pub itcm_reg: u32,
+    // memorias configurables
+    pub wramcnt: u8,
+    pub vramcnt: [u8; 9],
+    /// Para cada región de VRAM y cada página de 16 KB: desplazamiento dentro de `vram` o `u32::MAX` si no está mapeada.
+    pub pag_bg_a: [u32; 32],
+    pub pag_obj_a: [u32; 16],
+    pub pag_bg_b: [u32; 8],
+    pub pag_obj_b: [u32; 8],
+    pub pag_arm7: [u32; 16],
+    // interrupciones
+    pub ime: [u32; 2],
+    pub ie: [u32; 2],
+    pub iff: [u32; 2],
+    // pantalla
+    pub vcount: u16,
+    pub dispstat: [u16; 2],
+    pub teclas: u16,
+    pub extkeyin: u16,
+    pub tactil: Option<(u16, u16)>,
+    // IPC
+    pub ipc_sync: [u16; 2],
+    pub fifo: [VecDeque<u32>; 2],
+    pub fifo_cnt: [u16; 2],
+    pub fifo_ultimo: [u32; 2],
+    // temporizadores y DMA
+    pub timers: [[Temporizador; 4]; 2],
+    pub dma: [[Dma; 4]; 2],
+    // cartucho
+    pub rom_cnt: u32,
+    pub cart_cmd: [u8; 8],
+    pub cart_buf: VecDeque<u32>,
+    pub cart_dir: u32,
+    pub cart_resto: u32,
+    // división y raíz cuadrada (solo ARM9)
+    pub div_cnt: u16,
+    pub div_num: u64,
+    pub div_den: u64,
+    pub div_res: u64,
+    pub div_rem: u64,
+    pub sqrt_cnt: u16,
+    pub sqrt_param: u64,
+    pub sqrt_res: u32,
+    // otros
+    pub powcnt1: u16,
+    pub ciclos_bus: u64,
+    pub hblank_flag: bool,
+    pub halt7: bool,
+    pub vblank_flag: bool,
+    pub spi_estado: u8,
+    pub spi_cuenta: u8,
+    pub spi_dir: u32,
+    pub spi_salida: u8,
+    pub spi_valor: u16,
+    pub video: crate::video::Video,
+}
+
+impl Sistema {
+    pub fn nuevo() -> Sistema {
+        Sistema {
+            ram: vec![0; RAM],
+            wram: vec![0; 0x8000],
+            wram7: vec![0; 0x10000],
+            itcm: vec![0; 0x8000],
+            dtcm: vec![0; 0x4000],
+            vram: vec![0; VRAM_TOTAL],
+            pal: vec![0; 0x800],
+            oam: vec![0; 0x800],
+            bios9: vec![0; 0x8000],
+            bios7: vec![0; 0x4000],
+            rom: Vec::new(),
+            io9: vec![0; 0x2000],
+            io7: vec![0; 0x2000],
+            cp15_control: 0x0000_0078,
+            dtcm_base: 0x027C_0000,
+            dtcm_activa: false,
+            itcm_activa: false,
+            itcm_tam: 0,
+            dtcm_reg: 0,
+            itcm_reg: 0,
+            wramcnt: 3,
+            vramcnt: [0; 9],
+            pag_bg_a: [u32::MAX; 32],
+            pag_obj_a: [u32::MAX; 16],
+            pag_bg_b: [u32::MAX; 8],
+            pag_obj_b: [u32::MAX; 8],
+            pag_arm7: [u32::MAX; 16],
+            ime: [0; 2],
+            ie: [0; 2],
+            iff: [0; 2],
+            vcount: 0,
+            dispstat: [0; 2],
+            teclas: 0x03FF,
+            extkeyin: 0x007F,
+            tactil: None,
+            ipc_sync: [0; 2],
+            fifo: [VecDeque::new(), VecDeque::new()],
+            fifo_cnt: [0x0101; 2],
+            fifo_ultimo: [0; 2],
+            timers: [[Temporizador::default(); 4]; 2],
+            dma: [[Dma::default(); 4]; 2],
+            rom_cnt: 0,
+            cart_cmd: [0; 8],
+            cart_buf: VecDeque::new(),
+            cart_dir: 0,
+            cart_resto: 0,
+            div_cnt: 0,
+            div_num: 0,
+            div_den: 0,
+            div_res: 0,
+            div_rem: 0,
+            sqrt_cnt: 0,
+            sqrt_param: 0,
+            sqrt_res: 0,
+            powcnt1: 0x820F,
+            ciclos_bus: 0,
+            hblank_flag: false,
+            halt7: false,
+            vblank_flag: false,
+            spi_estado: 0,
+            spi_cuenta: 0,
+            spi_dir: 0,
+            spi_salida: 0,
+            spi_valor: 0,
+            video: crate::video::Video::nuevo(),
+        }
+    }
+
+    pub fn pedir_irq(&mut self, proc: usize, bit: u32) {
+        self.iff[proc] |= 1 << bit;
+    }
+    pub fn irq_pendiente(&self, proc: usize) -> bool {
+        self.ime[proc] & 1 != 0 && self.ie[proc] & self.iff[proc] != 0
+    }
+
+    // ------------------------------------------------------------------ VRAM
+    /// Recalcula las tablas de páginas de VRAM tras cambiar un VRAMCNT.
+    pub fn remapear_vram(&mut self) {
+        self.pag_bg_a = [u32::MAX; 32];
+        self.pag_obj_a = [u32::MAX; 16];
+        self.pag_bg_b = [u32::MAX; 8];
+        self.pag_obj_b = [u32::MAX; 8];
+        self.pag_arm7 = [u32::MAX; 16];
+        // (desplazamiento dentro de `vram`, tamaño en bytes) de cada banco
+        const BANCOS: [(u32, u32); 9] = [
+            (0x00000, 0x20000), // A
+            (0x20000, 0x20000), // B
+            (0x40000, 0x20000), // C
+            (0x60000, 0x20000), // D
+            (0x80000, 0x10000), // E
+            (0x90000, 0x4000),  // F
+            (0x94000, 0x4000),  // G
+            (0x98000, 0x8000),  // H
+            (0xA0000, 0x4000),  // I
+        ];
+        for b in 0..9 {
+            let cnt = self.vramcnt[b];
+            if cnt & 0x80 == 0 {
+                continue;
+            }
+            let mst = (cnt & 7) as u32;
+            let ofs = ((cnt >> 3) & 3) as u32;
+            let (base, tam) = BANCOS[b];
+            let paginas = tam / 0x4000;
+            for p in 0..paginas {
+                let off = base + p * 0x4000;
+                match (b, mst) {
+                    (0 | 1, 1) | (2 | 3, 1) => {
+                        let i = (ofs * 0x20000 / 0x4000 + p) as usize;
+                        self.pag_bg_a[i % 32] = off;
+                    }
+                    (0 | 1, 2) => {
+                        let i = ((ofs & 1) * 0x20000 / 0x4000 + p) as usize;
+                        self.pag_obj_a[i % 16] = off;
+                    }
+                    (2, 2) | (3, 2) => {
+                        let i = ((ofs & 1) * 0x20000 / 0x4000 + p) as usize;
+                        self.pag_arm7[i % 16] = off;
+                    }
+                    (2, 4) => self.pag_bg_b[p as usize % 8] = off,
+                    (3, 4) => self.pag_obj_b[p as usize % 8] = off,
+                    (4, 1) => self.pag_bg_a[p as usize % 32] = off,
+                    (4, 2) => self.pag_obj_a[p as usize % 16] = off,
+                    (5 | 6, 1) => {
+                        let i = ((ofs & 1) * 0x4000 / 0x4000 + (ofs & 2) * 0x10000 / 0x4000) as usize;
+                        self.pag_bg_a[i % 32] = off;
+                    }
+                    (5 | 6, 2) => {
+                        let i = ((ofs & 1) + (ofs & 2) * 4) as usize;
+                        self.pag_obj_a[i % 16] = off;
+                    }
+                    (7, 1) => self.pag_bg_b[(p as usize) % 8] = off,
+                    (8, 1) => self.pag_bg_b[2] = off,
+                    (8, 2) => self.pag_obj_b[p as usize % 8] = off,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn vram9_indice(&self, a: u32) -> Option<usize> {
+        let off = a & 0x001F_FFFF;
+        let pag = (off >> 14) as usize;
+        let base = match (a >> 21) & 7 {
+            0 => self.pag_bg_a[pag & 31],
+            1 => self.pag_bg_b[pag & 7],
+            2 => self.pag_obj_a[pag & 15],
+            3 => self.pag_obj_b[pag & 7],
+            _ => {
+                let o = (a & 0x000F_FFFF) as usize;
+                return if o < VRAM_TOTAL { Some(o) } else { None };
+            }
+        };
+        if base == u32::MAX {
+            None
+        } else {
+            Some(base as usize + (a & 0x3FFF) as usize)
+        }
+    }
+    fn vram7_indice(&self, a: u32) -> Option<usize> {
+        let pag = ((a & 0x3_FFFF) >> 14) as usize;
+        let base = self.pag_arm7[pag & 15];
+        if base == u32::MAX {
+            None
+        } else {
+            Some(base as usize + (a & 0x3FFF) as usize)
+        }
+    }
+
+    // ------------------------------------------------------------------ lecturas y escrituras de bytes
+    fn indice_wram9(&self, a: u32) -> Option<usize> {
+        match self.wramcnt & 3 {
+            0 => Some((a & 0x7FFF) as usize),
+            1 => Some(0x4000 + (a & 0x3FFF) as usize),
+            2 => Some((a & 0x3FFF) as usize),
+            _ => None,
+        }
+    }
+    fn indice_wram7(&self, a: u32) -> Option<usize> {
+        match self.wramcnt & 3 {
+            0 => None,
+            1 => Some((a & 0x3FFF) as usize),
+            2 => Some(0x4000 + (a & 0x3FFF) as usize),
+            _ => Some((a & 0x7FFF) as usize),
+        }
+    }
+
+    fn leer_byte9(&mut self, a: u32) -> u8 {
+        if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
+            return self.dtcm[(a - self.dtcm_base) as usize];
+        }
+        if self.itcm_activa && a < self.itcm_tam.max(0x8000) && a < 0x0200_0000 {
+            return self.itcm[(a & 0x7FFF) as usize];
+        }
+        match a >> 24 {
+            2 => self.ram[(a as usize) & (RAM - 1)],
+            3 => self.indice_wram9(a).map_or(0, |i| self.wram[i]),
+            4 => self.io_leer8(0, a),
+            5 => self.pal[(a & 0x7FF) as usize],
+            6 => self.vram9_indice(a).map_or(0, |i| self.vram[i]),
+            7 => self.oam[(a & 0x7FF) as usize],
+            0xFF if a >= 0xFFFF_0000 => self.bios9[(a & 0x7FFF) as usize],
+            _ => 0,
+        }
+    }
+    fn escribir_byte9(&mut self, a: u32, v: u8) {
+        if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
+            self.dtcm[(a - self.dtcm_base) as usize] = v;
+            return;
+        }
+        if self.itcm_activa && a < self.itcm_tam.max(0x8000) && a < 0x0200_0000 {
+            self.itcm[(a & 0x7FFF) as usize] = v;
+            return;
+        }
+        match a >> 24 {
+            2 => self.ram[(a as usize) & (RAM - 1)] = v,
+            3 => {
+                if let Some(i) = self.indice_wram9(a) {
+                    self.wram[i] = v;
+                }
+            }
+            4 => self.io_escribir8(0, a, v),
+            // En paleta, VRAM y OAM las escrituras de un byte se ignoran en hardware (salvo VRAM de objetos/fondos: también). Se aceptan por tolerancia.
+            5 => self.pal[(a & 0x7FF) as usize] = v,
+            6 => {
+                if let Some(i) = self.vram9_indice(a) {
+                    self.vram[i] = v;
+                }
+            }
+            7 => self.oam[(a & 0x7FF) as usize] = v,
+            _ => {}
+        }
+    }
+
+    fn leer_byte7(&mut self, a: u32) -> u8 {
+        match a >> 24 {
+            0 => {
+                if a < 0x4000 {
+                    self.bios7[a as usize]
+                } else {
+                    0
+                }
+            }
+            2 => self.ram[(a as usize) & (RAM - 1)],
+            3 => {
+                if a < 0x0380_0000 {
+                    match self.indice_wram7(a) {
+                        Some(i) => self.wram[i],
+                        None => self.wram7[(a & 0xFFFF) as usize],
+                    }
+                } else {
+                    self.wram7[(a & 0xFFFF) as usize]
+                }
+            }
+            4 => self.io_leer8(1, a),
+            6 => self.vram7_indice(a).map_or(0, |i| self.vram[i]),
+            _ => 0,
+        }
+    }
+    fn escribir_byte7(&mut self, a: u32, v: u8) {
+        match a >> 24 {
+            2 => self.ram[(a as usize) & (RAM - 1)] = v,
+            3 => {
+                if a < 0x0380_0000 {
+                    match self.indice_wram7(a) {
+                        Some(i) => self.wram[i] = v,
+                        None => self.wram7[(a & 0xFFFF) as usize] = v,
+                    }
+                } else {
+                    self.wram7[(a & 0xFFFF) as usize] = v;
+                }
+            }
+            4 => self.io_escribir8(1, a, v),
+            6 => {
+                if let Some(i) = self.vram7_indice(a) {
+                    self.vram[i] = v;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Vista del ARM9 sobre el sistema.
+pub struct Bus9<'a>(pub &'a mut Sistema);
+/// Vista del ARM7 sobre el sistema.
+pub struct Bus7<'a>(pub &'a mut Sistema);
+
+impl Bus for Bus9<'_> {
+    fn leer8(&mut self, a: u32) -> u8 {
+        self.0.leer_byte9(a)
+    }
+    fn leer16(&mut self, a: u32) -> u16 {
+        let a = a & !1;
+        if a >> 24 == 4 {
+            return self.0.io_leer16(0, a);
+        }
+        self.0.leer_byte9(a) as u16 | (self.0.leer_byte9(a + 1) as u16) << 8
+    }
+    fn leer32(&mut self, a: u32) -> u32 {
+        let a = a & !3;
+        if a >> 24 == 4 {
+            return self.0.io_leer32(0, a);
+        }
+        if a >> 24 == 2 {
+            let i = (a as usize) & (RAM - 1);
+            return u32::from_le_bytes([self.0.ram[i], self.0.ram[i + 1], self.0.ram[i + 2], self.0.ram[i + 3]]);
+        }
+        self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
+    }
+    fn escribir8(&mut self, a: u32, v: u8) {
+        self.0.escribir_byte9(a, v)
+    }
+    fn escribir16(&mut self, a: u32, v: u16) {
+        let a = a & !1;
+        if a >> 24 == 4 {
+            return self.0.io_escribir16(0, a, v);
+        }
+        self.0.escribir_byte9(a, v as u8);
+        self.0.escribir_byte9(a + 1, (v >> 8) as u8);
+    }
+    fn escribir32(&mut self, a: u32, v: u32) {
+        let a = a & !3;
+        if a >> 24 == 4 {
+            return self.0.io_escribir32(0, a, v);
+        }
+        if a >> 24 == 2 {
+            let i = (a as usize) & (RAM - 1);
+            self.0.ram[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            return;
+        }
+        self.escribir16(a, v as u16);
+        self.escribir16(a + 2, (v >> 16) as u16);
+    }
+    fn swi(&mut self, cpu: &mut crate::Cpu, n: u8) -> bool {
+        let dir = self.0.dtcm_base.wrapping_add(0x3FF8);
+        crate::bios::llamar(self, cpu, n, true, dir, 0)
+    }
+    fn cp15_leer(&mut self, cn: u32, cm: u32, op2: u32) -> u32 {
+        let s = &mut *self.0;
+        match (cn, cm, op2) {
+            (0, 0, 0) => 0x4105_9461, // identificación ARM946E-S
+            (0, 0, 1) => 0x0F0D_2112, // tamaños de caché
+            (1, 0, 0) => s.cp15_control,
+            (9, 1, 0) => s.dtcm_reg,
+            (9, 1, 1) => s.itcm_reg,
+            _ => 0,
+        }
+    }
+    fn cp15_escribir(&mut self, cn: u32, cm: u32, op2: u32, v: u32) {
+        let s = &mut *self.0;
+        match (cn, cm, op2) {
+            (1, 0, 0) => {
+                s.cp15_control = v;
+                s.dtcm_activa = v & (1 << 16) != 0;
+                s.itcm_activa = v & (1 << 18) != 0;
+            }
+            (9, 1, 0) => {
+                s.dtcm_reg = v;
+                s.dtcm_base = v & 0xFFFF_F000;
+            }
+            (9, 1, 1) => {
+                s.itcm_reg = v;
+                let tam_bits = (v >> 1) & 0x1F;
+                s.itcm_tam = if tam_bits >= 3 { 512u32 << tam_bits } else { 0 };
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Bus for Bus7<'_> {
+    fn leer8(&mut self, a: u32) -> u8 {
+        self.0.leer_byte7(a)
+    }
+    fn leer16(&mut self, a: u32) -> u16 {
+        let a = a & !1;
+        if a >> 24 == 4 {
+            return self.0.io_leer16(1, a);
+        }
+        self.0.leer_byte7(a) as u16 | (self.0.leer_byte7(a + 1) as u16) << 8
+    }
+    fn leer32(&mut self, a: u32) -> u32 {
+        let a = a & !3;
+        if a >> 24 == 4 {
+            return self.0.io_leer32(1, a);
+        }
+        self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
+    }
+    fn escribir8(&mut self, a: u32, v: u8) {
+        self.0.escribir_byte7(a, v)
+    }
+    fn escribir16(&mut self, a: u32, v: u16) {
+        let a = a & !1;
+        if a >> 24 == 4 {
+            return self.0.io_escribir16(1, a, v);
+        }
+        self.0.escribir_byte7(a, v as u8);
+        self.0.escribir_byte7(a + 1, (v >> 8) as u8);
+    }
+    fn escribir32(&mut self, a: u32, v: u32) {
+        let a = a & !3;
+        if a >> 24 == 4 {
+            return self.0.io_escribir32(1, a, v);
+        }
+        self.escribir16(a, v as u16);
+        self.escribir16(a + 2, (v >> 16) as u16);
+    }
+    fn swi(&mut self, cpu: &mut crate::Cpu, n: u8) -> bool {
+        crate::bios::llamar(self, cpu, n, false, 0x0380_FFF8, 0)
+    }
+}

@@ -12,4 +12,8 @@ pub trait Bus {
         0
     }
     fn cp15_escribir(&mut self, _cn: u32, _cm: u32, _op2: u32, _v: u32) {}
+    /// BIOS de alto nivel: atiende una llamada SWI. Devuelve `true` si la resolvió.
+    fn swi(&mut self, _cpu: &mut crate::Cpu, _n: u8) -> bool {
+        false
+    }
 }
