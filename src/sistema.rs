@@ -8,6 +8,11 @@ pub fn leer_io16(io: &[u8], off: usize) -> u16 {
     io[off] as u16 | (io[off + 1] as u16) << 8
 }
 
+pub fn vigilar() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WATCH").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()).unwrap_or(0))
+}
+
 pub const RAM: usize = 4 << 20;
 pub const VRAM_TOTAL: usize = 0xA4000;
 
@@ -100,6 +105,8 @@ pub struct Sistema {
     pub ciclos_bus: u64,
     pub hblank_flag: bool,
     pub halt7: bool,
+    pub cart_log: Vec<u32>,
+    pub cart_cuenta: u32,
     pub parar: bool,
     pub flash: Vec<u8>,
     pub flash_wel: bool,
@@ -176,6 +183,8 @@ impl Sistema {
             ciclos_bus: 0,
             hblank_flag: false,
             halt7: false,
+            cart_log: Vec::new(),
+            cart_cuenta: 0,
             parar: false,
             flash: Vec::new(),
             flash_wel: false,
@@ -330,7 +339,7 @@ impl Sistema {
         }
     }
     fn escribir_byte9(&mut self, a: u32, v: u8) {
-        if a >> 2 == 0x022a_cc04 >> 2 && std::env::var("WATCH").is_ok() {
+        if a >> 2 == vigilar() >> 2 && vigilar() != 0 {
             eprintln!("ARM9 escribe {:08x} <- {:02x}", a, v);
         }
         if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
@@ -395,7 +404,7 @@ impl Sistema {
         if a >> 24 == 2 && self.traza.is_some() {
             *self.traza.as_mut().unwrap().entry((7, a, true)).or_insert(0) += 1;
         }
-        if a >> 2 == 0x022a_cc04 >> 2 && std::env::var("WATCH").is_ok() {
+        if a >> 2 == vigilar() >> 2 && vigilar() != 0 {
             eprintln!("ARM7 escribe {:08x} <- {:02x}", a, v);
         }
         match a >> 24 {
@@ -464,7 +473,7 @@ impl Bus for Bus9<'_> {
         if a >> 24 == 4 {
             return self.0.io_escribir32(0, a, v);
         }
-        if a == 0x022a_cc04 && std::env::var("WATCH").is_ok() {
+        if a == vigilar() {
             eprintln!("ARM9 escribe32 {:08x} <- {:08x}", a, v);
         }
         if a >> 24 == 2 {

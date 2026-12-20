@@ -43,7 +43,7 @@ impl Nds {
                     self.hist_r5.push((pc, self.c9.r));
                 }
                 self.anillo9.push_back((pc, self.c9.r, op));
-                if self.anillo9.len() > 120 {
+                if self.anillo9.len() > 600 {
                     self.anillo9.pop_front();
                 }
                 if Some(pc) == self.parar_en {
@@ -78,6 +78,9 @@ impl Nds {
             }
         }
         if sis.ime[proc] & 1 != 0 && sis.ie[proc] & sis.iff[proc] != 0 && c.cpsr & 0x80 == 0 {
+            if std::env::var("TRAZA_IRQ").is_ok() {
+                eprintln!("IRQ{} if={:x} ie={:x}", proc, sis.iff[proc], sis.ie[proc]);
+            }
             c.excepcion_irq();
         }
         if proc == 0 {

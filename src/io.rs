@@ -526,6 +526,10 @@ impl Sistema {
                     let timing = if proc == 0 { (c >> 11) & 7 } else { (c >> 12) & 3 };
                     let es_cart = if proc == 0 { timing == 5 } else { timing == 2 };
                     if es_cart {
+                        if std::env::var("TRAZA_DMA").is_ok() {
+                            let d = self.dma[proc][n];
+                            eprintln!("DMA cart ch{} dst={:08x} cnt={} ctl={:04x} buf={}", n, d.destino_int, d.cuenta_int, d.control, self.cart_buf.len());
+                        }
                         self.dma_ejecutar(proc, n);
                         hecho = true;
                     }

@@ -24,6 +24,10 @@ impl Sistema {
             n => 0x100usize << n,
         };
         let cmd = self.cart_cmd;
+        self.cart_cuenta += 1;
+        if cmd[0] == 0xB7 {
+            self.cart_log.push((cmd[1] as u32) << 24 | (cmd[2] as u32) << 16 | (cmd[3] as u32) << 8 | cmd[4] as u32);
+        }
         if std::env::var("TRAZA_CART").is_ok() {
             eprintln!("CART cmd={:02x?} tam={} cnt={:08x}", cmd, tam, self.rom_cnt);
         }

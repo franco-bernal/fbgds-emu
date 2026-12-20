@@ -9,6 +9,9 @@ fn volver_mismo_swi(c: &mut Cpu) {
 
 pub fn llamar<B: Bus>(b: &mut B, c: &mut Cpu, n: u8, es9: bool, flags_irq: u32, ime_off: u32) -> bool {
     let _ = ime_off;
+    if std::env::var("TRAZA_SWI_TODAS").is_ok() {
+        eprintln!("SWI9={} {:#x} r0={:x} r1={:x} r2={:x}", es9, n, c.r[0], c.r[1], c.r[2]);
+    }
     match n {
         0x03 => {
             // WaitByLoop: cada vuelta son 4 ciclos; los juegos dependen de este retraso para sincronizar los dos procesadores
