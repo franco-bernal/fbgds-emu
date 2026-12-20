@@ -17,6 +17,9 @@ pub struct Nds {
     pub cuadros: u64,
     pub anillo9: std::collections::VecDeque<(u32, [u32; 16], u32)>,
     pub depurar: bool,
+    pub llamadas: Vec<(u32, u32, u32)>,
+    pub lr_prev: u32,
+    pub pc_prev: u32,
     pub parar_en: Option<u32>,
     pub hist_r5: Vec<(u32, [u32; 16])>,
     pub parada: bool,
@@ -24,7 +27,7 @@ pub struct Nds {
 
 impl Nds {
     pub fn nuevo() -> Nds {
-        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, parar_en: None, hist_r5: Vec::new(), parada: false }
+        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, llamadas: Vec::new(), lr_prev: 0, pc_prev: 0, parar_en: None, hist_r5: Vec::new(), parada: false }
     }
 
     pub fn cargar(&mut self, rom: Vec<u8>) -> Result<(), String> {
@@ -46,6 +49,11 @@ impl Nds {
                 if self.anillo9.len() > 600 {
                     self.anillo9.pop_front();
                 }
+                if self.c9.r[14] != self.lr_prev && (self.c9.r[14] & !1) == self.pc_prev.wrapping_add(if self.c9.cpsr & 0x20 != 0 { 2 } else { 4 }) & !1 || (self.c9.r[14] != self.lr_prev && (self.c9.r[14] & !1).wrapping_sub(self.pc_prev) <= 4 && self.c9.r[14] > self.pc_prev) {
+                    self.llamadas.push((pc, self.pc_prev, self.cuadros as u32));
+                }
+                self.lr_prev = self.c9.r[14];
+                self.pc_prev = pc;
                 if Some(pc) == self.parar_en {
                     self.parada = true;
                 }

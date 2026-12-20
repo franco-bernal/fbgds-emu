@@ -1,0 +1,10 @@
+use ds_core::nds::Nds;
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let mut n = Nds::nuevo();
+    n.cargar(std::fs::read(&a[1]).unwrap()).unwrap();
+    n.depurar = true;
+    n.parar_en = Some(u32::from_str_radix(&a[2], 16).unwrap());
+    for _ in 0..600 { n.cuadro(); if n.parada { break; } }
+    println!("{} en el cuadro {}", if n.parada { "SE EJECUTA" } else { "NUNCA se ejecuta" }, n.cuadros);
+}
