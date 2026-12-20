@@ -43,20 +43,22 @@ pub fn crc16(datos: &[u8], inicial: u16) -> u16 {
     crc
 }
 
-/// Byte de la memoria flash del firmware (solo la cabecera mínima y los ajustes de usuario).
-pub fn firmware_byte(dir: u32) -> u8 {
-    let dir = dir & 0x3FFFF;
-    if dir == 0x20 {
-        return 0xC0; // 0x7FC0 · 8 = 0x3FE00
-    }
-    if dir == 0x21 {
-        return 0x7F;
-    }
+/// Contenido inicial de la memoria flash del firmware (256 KB): cabecera mínima y dos copias de los ajustes de usuario.
+pub fn flash_inicial() -> Vec<u8> {
+    let mut f = vec![0xFFu8; 0x40000];
+    f[..0x200].fill(0);
+    f[0x20] = 0xC0; // dirección de los ajustes de usuario: 0x7FC0 · 8 = 0x3FE00
+    f[0x21] = 0x7F;
+    f[0x1D] = 0xFF; // DS original
     let a = ajustes_usuario();
-    if (0x3FE00..0x3FF00).contains(&dir) || (0x3FF00..0x40000).contains(&dir) {
-        return a[(dir & 0xFF) as usize];
-    }
-    0xFF
+    f[0x3FE00..0x3FF00].copy_from_slice(&a);
+    let mut b = a;
+    b[0x70] = 1; // contador de actualización: la copia B es la «nueva»
+    let crc = crc16(&b[0..0x70], 0xFFFF);
+    b[0x72] = crc as u8;
+    b[0x73] = (crc >> 8) as u8;
+    f[0x3FF00..0x40000].copy_from_slice(&b);
+    f
 }
 
 fn rd32(r: &[u8], o: usize) -> u32 {
@@ -96,7 +98,7 @@ fn escribir_bios(sis: &mut Sistema) {
         sis.bios7[o..o + 4].copy_from_slice(&w.to_le_bytes());
     }
     // los demás vectores quedan como «bucle infinito» (b .)
-    for v in [0x00usize, 0x04, 0x0C, 0x10, 0x14, 0x1C] {
+    for v in [0x00usize, 0x04, 0x0C, 0x10, 0x14] {
         sis.bios9[v..v + 4].copy_from_slice(&0xEAFFFFFEu32.to_le_bytes());
         sis.bios7[v..v + 4].copy_from_slice(&0xEAFFFFFEu32.to_le_bytes());
     }

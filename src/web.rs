@@ -1,0 +1,114 @@
+//! Interfaz para el navegador (WebAssembly). Una sola instancia global: el emulador corre en un solo hilo.
+
+use crate::nds::Nds;
+
+static mut MAQUINA: Option<Nds> = None;
+static mut ENTRADA: Vec<u8> = Vec::new();
+static mut ERROR: Vec<u8> = Vec::new();
+
+#[allow(static_mut_refs)]
+fn m() -> Option<&'static mut Nds> {
+    unsafe { MAQUINA.as_mut() }
+}
+
+/// Reserva `n` bytes para que JavaScript copie la ROM ahí; devuelve el puntero.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_reservar(n: usize) -> *mut u8 {
+    unsafe {
+        ENTRADA = vec![0u8; n];
+        ENTRADA.as_mut_ptr()
+    }
+}
+
+/// Crea la máquina con la ROM copiada por `ds_reservar`. Devuelve 1 si arrancó; si no, el motivo queda en `ds_error`.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_iniciar() -> u32 {
+    unsafe {
+        let rom = std::mem::take(&mut ENTRADA);
+        let mut n = Nds::nuevo();
+        match n.cargar(rom) {
+            Ok(()) => {
+                MAQUINA = Some(n);
+                ERROR.clear();
+                1
+            }
+            Err(e) => {
+                ERROR = e.into_bytes();
+                0
+            }
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_error() -> *const u8 {
+    unsafe { ERROR.as_ptr() }
+}
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_error_largo() -> usize {
+    unsafe { ERROR.len() }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_cuadro() {
+    if let Some(n) = m() {
+        n.cuadro();
+    }
+}
+
+/// Teclas activas: bit0 A, 1 B, 2 Select, 3 Start, 4 Derecha, 5 Izquierda, 6 Arriba, 7 Abajo, 8 R, 9 L, 10 X, 11 Y.
+#[no_mangle]
+pub extern "C" fn ds_teclas(t: u32) {
+    if let Some(n) = m() {
+        n.teclas(t as u16);
+    }
+}
+
+/// Toque en la pantalla inferior (coordenadas 0..255 × 0..191). `activo` = 0 suelta el lápiz.
+#[no_mangle]
+pub extern "C" fn ds_toque(x: u32, y: u32, activo: u32) {
+    if let Some(n) = m() {
+        n.toque(if activo != 0 { Some((x.min(255) as u16, y.min(191) as u16)) } else { None });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_imagen_arriba() -> *const u8 {
+    m().map(|n| n.imagen_superior().as_ptr() as *const u8).unwrap_or(std::ptr::null())
+}
+#[no_mangle]
+pub extern "C" fn ds_imagen_abajo() -> *const u8 {
+    m().map(|n| n.imagen_inferior().as_ptr() as *const u8).unwrap_or(std::ptr::null())
+}
+#[no_mangle]
+pub extern "C" fn ds_ancho() -> u32 {
+    256
+}
+#[no_mangle]
+pub extern "C" fn ds_alto() -> u32 {
+    192
+}
+
+/// Estado interno para diagnóstico: 0 pc9, 1 pc7, 2 cpsr9, 3 cpsr7, 4 dispcnt A, 5 dispcnt B, 6 powcnt, 7 ime9, 8 ie9, 9 if9.
+#[no_mangle]
+pub extern "C" fn ds_estado(i: u32) -> u32 {
+    match m() {
+        None => 0,
+        Some(n) => match i {
+            0 => n.c9.r[15].wrapping_sub(8),
+            1 => n.c7.r[15].wrapping_sub(8),
+            2 => n.c9.cpsr,
+            3 => n.c7.cpsr,
+            4 => n.sis.io9[0] as u32 | (n.sis.io9[1] as u32) << 8 | (n.sis.io9[2] as u32) << 16 | (n.sis.io9[3] as u32) << 24,
+            5 => n.sis.io9[0x1000] as u32 | (n.sis.io9[0x1001] as u32) << 8 | (n.sis.io9[0x1002] as u32) << 16 | (n.sis.io9[0x1003] as u32) << 24,
+            6 => n.sis.powcnt1 as u32,
+            7 => n.sis.ime[0],
+            8 => n.sis.ie[0],
+            _ => n.sis.iff[0],
+        },
+    }
+}

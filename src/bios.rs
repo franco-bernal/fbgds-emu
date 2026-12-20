@@ -11,7 +11,8 @@ pub fn llamar<B: Bus>(b: &mut B, c: &mut Cpu, n: u8, es9: bool, flags_irq: u32, 
     let _ = ime_off;
     match n {
         0x03 => {
-            // WaitByLoop: no hace falta esperar
+            // WaitByLoop: cada vuelta son 4 ciclos; los juegos dependen de este retraso para sincronizar los dos procesadores
+            c.pausa = c.r[0].saturating_mul(2);
             true
         }
         0x04 | 0x05 => {

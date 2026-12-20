@@ -15,11 +15,14 @@ pub struct Nds {
     pub c7: Cpu,
     pub cargada: bool,
     pub cuadros: u64,
+    pub anillo9: std::collections::VecDeque<(u32, [u32; 16], u32)>,
+    pub depurar: bool,
+    pub parada: bool,
 }
 
 impl Nds {
     pub fn nuevo() -> Nds {
-        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0 }
+        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, parada: false }
     }
 
     pub fn cargar(&mut self, rom: Vec<u8>) -> Result<(), String> {
@@ -31,6 +34,18 @@ impl Nds {
 
     fn ejecutar_cpus(&mut self, n9: u32, n7: u32) {
         for _ in 0..n9 {
+            if self.depurar && !self.parada {
+                let pc = self.c9.r[15].wrapping_sub(if self.c9.cpsr & 0x20 != 0 { 4 } else { 8 });
+                let op = if self.c9.cpsr & 0x20 != 0 { crate::Bus::leer16(&mut Bus9(&mut self.sis), pc) as u32 } else { crate::Bus::leer32(&mut Bus9(&mut self.sis), pc) };
+                self.anillo9.push_back((pc, self.c9.r, op));
+                if self.anillo9.len() > 40 {
+                    self.anillo9.pop_front();
+                }
+                let valido = (0x0200_0000..0x0240_0000).contains(&pc) || pc >= 0xFFFF_0000 || (0x027E_0000..0x0280_0000).contains(&pc) || pc < 0x0200_0000;
+                if !valido {
+                    self.parada = true;
+                }
+            }
             Self::paso(&mut self.sis, &mut self.c9, 0);
         }
         for _ in 0..n7 {
@@ -40,6 +55,10 @@ impl Nds {
 
     #[inline]
     fn paso(sis: &mut Sistema, c: &mut Cpu, proc: usize) {
+        if c.pausa > 0 {
+            c.pausa -= 1;
+            return;
+        }
         if c.detenido {
             if sis.ie[proc] & sis.iff[proc] != 0 {
                 c.detenido = false;

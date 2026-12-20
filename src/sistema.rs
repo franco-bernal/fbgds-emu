@@ -100,6 +100,11 @@ pub struct Sistema {
     pub ciclos_bus: u64,
     pub hblank_flag: bool,
     pub halt7: bool,
+    pub flash: Vec<u8>,
+    pub flash_wel: bool,
+    pub spi_cmd: u8,
+    pub rtc: crate::rtc::Rtc,
+    pub traza: Option<std::collections::HashMap<(usize, u32, bool), u32>>,
     pub vblank_flag: bool,
     pub spi_estado: u8,
     pub spi_cuenta: u8,
@@ -170,6 +175,11 @@ impl Sistema {
             ciclos_bus: 0,
             hblank_flag: false,
             halt7: false,
+            flash: Vec::new(),
+            flash_wel: false,
+            spi_cmd: 0,
+            rtc: Default::default(),
+            traza: None,
             vblank_flag: false,
             spi_estado: 0,
             spi_cuenta: 0,
@@ -318,6 +328,9 @@ impl Sistema {
         }
     }
     fn escribir_byte9(&mut self, a: u32, v: u8) {
+        if a >> 2 == 0x0218_0498 >> 2 && std::env::var("WATCH").is_ok() {
+            eprintln!("ARM9 escribe {:08x} <- {:02x}", a, v);
+        }
         if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
             self.dtcm[(a - self.dtcm_base) as usize] = v;
             return;
@@ -347,6 +360,11 @@ impl Sistema {
     }
 
     fn leer_byte7(&mut self, a: u32) -> u8 {
+        if a >> 24 == 2 {
+            if let Some(t) = self.traza.as_mut() {
+                *t.entry((1, a & !3, false)).or_insert(0) += 1;
+            }
+        }
         match a >> 24 {
             0 => {
                 if a < 0x4000 {
@@ -372,6 +390,12 @@ impl Sistema {
         }
     }
     fn escribir_byte7(&mut self, a: u32, v: u8) {
+        if a >> 24 == 2 && self.traza.is_some() {
+            *self.traza.as_mut().unwrap().entry((7, a, true)).or_insert(0) += 1;
+        }
+        if a >> 2 == 0x0218_0498 >> 2 && std::env::var("WATCH").is_ok() {
+            eprintln!("ARM7 escribe {:08x} <- {:02x}", a, v);
+        }
         match a >> 24 {
             2 => self.ram[(a as usize) & (RAM - 1)] = v,
             3 => {
@@ -437,6 +461,9 @@ impl Bus for Bus9<'_> {
         let a = a & !3;
         if a >> 24 == 4 {
             return self.0.io_escribir32(0, a, v);
+        }
+        if a == 0x0218_0498 && std::env::var("WATCH").is_ok() {
+            eprintln!("ARM9 escribe32 {:08x} <- {:08x}", a, v);
         }
         if a >> 24 == 2 {
             let i = (a as usize) & (RAM - 1);

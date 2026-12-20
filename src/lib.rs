@@ -7,9 +7,12 @@ mod boot;
 mod cart;
 mod cpu;
 mod io;
+mod rtc;
 pub mod sistema;
 mod video;
 pub mod nds;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 pub use bus::Bus;
 
@@ -27,6 +30,8 @@ pub struct Cpu {
     pub ciclos_paso: u32,
     pub v5: bool,
     pub base_vectores: u32,
+    /// Instrucciones que el procesador debe «esperar» (la llamada WaitByLoop de la BIOS consume tiempo real).
+    pub pausa: u32,
 }
 
 impl Cpu {
@@ -44,6 +49,7 @@ impl Cpu {
             ciclos_paso: 0,
             v5,
             base_vectores,
+            pausa: 0,
         }
     }
 

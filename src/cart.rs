@@ -58,6 +58,7 @@ impl Sistema {
             self.cart_terminar();
         } else {
             self.rom_cnt |= 0x0080_0000;
+            self.dma_cartucho();
         }
     }
 
@@ -88,6 +89,9 @@ impl Sistema {
             return;
         }
         let dispositivo = (cnt >> 8) & 3;
+        if std::env::var("TRAZA_SPI").is_ok() {
+            eprintln!("SPI cnt={:04x} dato={:02x}", cnt, v & 0xFF);
+        }
         let mantener = cnt & 0x0800 != 0;
         let entrada = (v & 0xFF) as u8;
         let salida = match dispositivo {
@@ -98,32 +102,110 @@ impl Sistema {
         };
         self.spi_salida = salida;
         if !mantener {
+            if dispositivo == 1 && self.spi_estado == 3 {
+                self.flash_wel = false; // la página queda escrita y la escritura se deshabilita sola
+            }
             self.spi_estado = 0;
             self.spi_cuenta = 0;
         }
     }
 
     fn spi_firmware(&mut self, entrada: u8) -> u8 {
-        // Lectura (0x03) de la memoria flash: se entrega solo la zona de ajustes de usuario.
+        // Memoria flash del firmware (256 KB): lectura, escritura de página y registro de estado.
+        if self.flash.is_empty() {
+            self.flash = crate::boot::flash_inicial();
+        }
         match self.spi_estado {
             0 => {
-                self.spi_estado = if entrada == 0x03 { 1 } else { 9 };
                 self.spi_cuenta = 0;
                 self.spi_dir = 0;
+                self.spi_estado = match entrada {
+                    0x03 | 0x0B | 0x0A | 0x02 | 0xDB | 0xD8 | 0x20 => {
+                        self.spi_cmd = entrada;
+                        1
+                    }
+                    0x05 => 4,
+                    0x06 => {
+                        self.flash_wel = true;
+                        9
+                    }
+                    0x04 => {
+                        self.flash_wel = false;
+                        9
+                    }
+                    0x9F => 5,
+                    _ => 9,
+                };
                 0
             }
             1 => {
                 self.spi_dir = self.spi_dir << 8 | entrada as u32;
                 self.spi_cuenta += 1;
                 if self.spi_cuenta == 3 {
-                    self.spi_estado = 2;
+                    self.spi_dir &= 0x3FFFF;
+                    match self.spi_cmd {
+                        0x03 => self.spi_estado = 2,
+                        0x0B => self.spi_estado = 6, // un byte falso antes de los datos
+                        0x0A | 0x02 => {
+                            if self.flash_wel {
+                                // 0x0A = borrar y escribir la página; 0x02 = solo escribir
+                                if self.spi_cmd == 0x0A {
+                                    let base = (self.spi_dir & !0xFF) as usize;
+                                    for i in 0..256 {
+                                        self.flash[base + i] = 0xFF;
+                                    }
+                                }
+                            }
+                            self.spi_estado = 3;
+                        }
+                        _ => {
+                            // borrado de sector/página: se aplica de inmediato
+                            if self.flash_wel {
+                                let (base, largo) = match self.spi_cmd {
+                                    0xD8 => ((self.spi_dir & !0xFFFF) as usize, 0x10000),
+                                    0xDB => ((self.spi_dir & !0xFF) as usize, 0x100),
+                                    _ => ((self.spi_dir & !0xFF) as usize, 0x100),
+                                };
+                                for i in 0..largo {
+                                    if base + i < self.flash.len() {
+                                        self.flash[base + i] = 0xFF;
+                                    }
+                                }
+                                self.flash_wel = false;
+                            }
+                            self.spi_estado = 9;
+                        }
+                    }
                 }
                 0
             }
             2 => {
-                let b = crate::boot::firmware_byte(self.spi_dir);
+                let b = self.flash[(self.spi_dir & 0x3FFFF) as usize];
                 self.spi_dir += 1;
                 b
+            }
+            6 => {
+                self.spi_estado = 2;
+                0
+            }
+            3 => {
+                if self.flash_wel {
+                    let a = (self.spi_dir & 0x3FFFF) as usize;
+                    let pagina = a & !0xFF;
+                    let off = a & 0xFF;
+                    self.flash[pagina + off] &= entrada;
+                    self.spi_dir = (pagina + ((off + 1) & 0xFF)) as u32;
+                }
+                0
+            }
+            4 => {
+                // estado: bit 1 = escritura habilitada; la escritura termina al instante (bit 0 = 0)
+                (self.flash_wel as u8) << 1
+            }
+            5 => {
+                let i = self.spi_cuenta as usize;
+                self.spi_cuenta += 1;
+                [0x20u8, 0x40, 0x12].get(i).copied().unwrap_or(0)
             }
             _ => 0,
         }

@@ -50,6 +50,9 @@ impl Sistema {
     }
 
     pub fn io_leer16(&mut self, proc: usize, a: u32) -> u16 {
+        if let Some(t) = self.traza.as_mut() {
+            *t.entry((proc, a & !1, false)).or_insert(0) += 1;
+        }
         if a >> 20 == 0x041 {
             return (self.io_leer32(proc, a & !3) >> ((a & 2) * 8)) as u16;
         }
@@ -79,6 +82,7 @@ impl Sistema {
             0x216 => (self.iff[proc] >> 16) as u16,
             0x100 | 0x104 | 0x108 | 0x10C => self.timers[proc][(off - 0x100) / 4].contador,
             0x102 | 0x106 | 0x10A | 0x10E => self.timers[proc][(off - 0x102) / 4].control,
+            0x138 if proc == 1 => self.rtc_leer(),
             0x1A4 => self.rom_cnt as u16,
             0x1A6 => (self.rom_cnt >> 16) as u16,
             0x1C2 if proc == 1 => self.spi_leer(),
@@ -153,6 +157,9 @@ impl Sistema {
     }
 
     pub fn io_escribir16(&mut self, proc: usize, a: u32, v: u16) {
+        if let Some(t) = self.traza.as_mut() {
+            *t.entry((proc, a & !1, true)).or_insert(0) += 1;
+        }
         let off = (a & 0x1FFE) as usize;
         match off {
             0x004 => {
@@ -161,6 +168,9 @@ impl Sistema {
                 return;
             }
             0x180 => {
+                if std::env::var("TRAZA_IPC").is_ok() {
+                    eprintln!("IPC{} <- {:04x}", if proc == 0 { 9 } else { 7 }, v);
+                }
                 self.ipc_sync[proc] = (self.ipc_sync[proc] & 0x000F) | (v & 0x6F00);
                 if v & 0x2000 != 0 && self.ipc_sync[1 - proc] & 0x4000 != 0 {
                     self.pedir_irq(1 - proc, IRQ_IPC_SYNC);
@@ -203,6 +213,10 @@ impl Sistema {
                     t.contador = t.recarga;
                     t.resto = 0;
                 }
+                return;
+            }
+            0x138 if proc == 1 => {
+                self.rtc_escribir(v);
                 return;
             }
             0x1A0 => {
@@ -269,6 +283,7 @@ impl Sistema {
                     }
                 }
             }
+            let v = if campo >= 10 { self.dma[proc][n].control } else { v };
             let io = self.io(proc);
             io[off] = v as u8;
             io[off + 1] = (v >> 8) as u8;
@@ -322,6 +337,9 @@ impl Sistema {
         }
     }
     fn fifo_enviar(&mut self, proc: usize, v: u32) {
+        if std::env::var("TRAZA_FIFO").is_ok() {
+            eprintln!("FIFO{} envia {:08x} (cola {})", if proc == 0 { 9 } else { 7 }, v, self.fifo[proc].len());
+        }
         if self.fifo_cnt[proc] & 0x8000 == 0 {
             return;
         }
@@ -478,6 +496,32 @@ impl Sistema {
             let io = if proc == 0 { &mut self.io9 } else { &mut self.io7 };
             io[off] = c as u8;
             io[off + 1] = (c >> 8) as u8;
+        }
+    }
+
+    /// DMA sincronizado con la ranura del cartucho: reparte las palabras que ya están listas.
+    pub fn dma_cartucho(&mut self) {
+        let mut guardia = 0;
+        while !self.cart_buf.is_empty() && guardia < 4096 {
+            guardia += 1;
+            let mut hecho = false;
+            for proc in 0..2 {
+                for n in 0..4 {
+                    let c = self.dma[proc][n].control;
+                    if c & 0x8000 == 0 {
+                        continue;
+                    }
+                    let timing = if proc == 0 { (c >> 11) & 7 } else { (c >> 12) & 3 };
+                    let es_cart = if proc == 0 { timing == 5 } else { timing == 2 };
+                    if es_cart {
+                        self.dma_ejecutar(proc, n);
+                        hecho = true;
+                    }
+                }
+            }
+            if !hecho {
+                break;
+            }
         }
     }
 
