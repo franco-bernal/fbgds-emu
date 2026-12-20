@@ -66,6 +66,9 @@ pub struct Sistema {
     pub pag_obj_a: [u32; 16],
     pub pag_bg_b: [u32; 8],
     pub pag_obj_b: [u32; 8],
+    /// Paletas extendidas: por motor, 4 ranuras de 8 KB para fondos y 1 bloque de 8 KB para objetos (desplazamiento en `vram`).
+    pub ext_bg: [[u32; 4]; 2],
+    pub ext_obj: [u32; 2],
     pub pag_arm7: [u32; 16],
     // interrupciones
     pub ime: [u32; 2],
@@ -151,6 +154,8 @@ impl Sistema {
             pag_obj_a: [u32::MAX; 16],
             pag_bg_b: [u32::MAX; 8],
             pag_obj_b: [u32::MAX; 8],
+            ext_bg: [[u32::MAX; 4]; 2],
+            ext_obj: [u32::MAX; 2],
             pag_arm7: [u32::MAX; 16],
             ime: [0; 2],
             ie: [0; 2],
@@ -215,6 +220,8 @@ impl Sistema {
         self.pag_obj_a = [u32::MAX; 16];
         self.pag_bg_b = [u32::MAX; 8];
         self.pag_obj_b = [u32::MAX; 8];
+        self.ext_bg = [[u32::MAX; 4]; 2];
+        self.ext_obj = [u32::MAX; 2];
         self.pag_arm7 = [u32::MAX; 16];
         // (desplazamiento dentro de `vram`, tamaño en bytes) de cada banco
         const BANCOS: [(u32, u32); 9] = [
@@ -254,8 +261,23 @@ impl Sistema {
                     }
                     (2, 4) => self.pag_bg_b[p as usize % 8] = off,
                     (3, 4) => self.pag_obj_b[p as usize % 8] = off,
+                    (4, 4) => {
+                        self.ext_bg[0][(p as usize * 2) % 4] = off;
+                        self.ext_bg[0][(p as usize * 2 + 1) % 4] = off + 0x2000;
+                    }
                     (4, 1) => self.pag_bg_a[p as usize % 32] = off,
                     (4, 2) => self.pag_obj_a[p as usize % 16] = off,
+                    (5 | 6, 4) => {
+                        let r = ((ofs & 1) * 2) as usize;
+                        self.ext_bg[0][r] = off;
+                        self.ext_bg[0][r + 1] = off + 0x2000;
+                    }
+                    (5 | 6, 5) => self.ext_obj[0] = off,
+                    (7, 2) => {
+                        self.ext_bg[1][(p as usize * 2) % 4] = off;
+                        self.ext_bg[1][(p as usize * 2 + 1) % 4] = off + 0x2000;
+                    }
+                    (8, 3) => self.ext_obj[1] = off,
                     (5 | 6, 1) => {
                         let i = ((ofs & 1) * 0x4000 / 0x4000 + (ofs & 2) * 0x10000 / 0x4000) as usize;
                         self.pag_bg_a[i % 32] = off;

@@ -53,6 +53,23 @@ impl Sistema {
             self.vram[base as usize + (off & 0x3FFF) as usize]
         }
     }
+    /// Color de la paleta extendida de fondos. `None` si el banco no está asignado (el píxel queda transparente).
+    fn paleta_ext_fondo(&self, motor: usize, ranura: usize, paleta: usize, c: usize) -> Option<u32> {
+        let base = self.ext_bg[motor][ranura & 3];
+        if base == u32::MAX {
+            return None;
+        }
+        let o = base as usize + paleta * 512 + c * 2;
+        Some(bgr555(self.vram[o] as u16 | (self.vram[o + 1] as u16) << 8))
+    }
+    fn paleta_ext_objeto(&self, motor: usize, paleta: usize, c: usize) -> Option<u32> {
+        let base = self.ext_obj[motor];
+        if base == u32::MAX {
+            return None;
+        }
+        let o = base as usize + paleta * 512 + c * 2;
+        Some(bgr555(self.vram[o] as u16 | (self.vram[o + 1] as u16) << 8))
+    }
     fn paleta(&self, motor: usize, objeto: bool, i: usize) -> u32 {
         let o = motor * 0x400 + if objeto { 0x200 } else { 0 } + i * 2;
         bgr555(self.pal[o] as u16 | (self.pal[o + 1] as u16) << 8)
@@ -221,7 +238,15 @@ impl Sistema {
             if color256 {
                 let c = self.vram_fondo(motor, base_car + tile * 64 + cy * 8 + cx) as usize;
                 if c != 0 {
-                    linea[x] = self.paleta(motor, false, c);
+                    if dispcnt & 0x4000_0000 != 0 {
+                        // paleta extendida: ranura = fondo (BG0/BG1 pueden pasar a 2/3 con el bit 13)
+                        let ranura = if bg < 2 && cnt & 0x2000 != 0 { bg + 2 } else { bg };
+                        if let Some(col) = self.paleta_ext_fondo(motor, ranura, (entrada >> 12) as usize, c) {
+                            linea[x] = col;
+                        }
+                    } else {
+                        linea[x] = self.paleta(motor, false, c);
+                    }
                 }
             } else {
                 let b = self.vram_fondo(motor, base_car + tile * 32 + cy * 4 + cx / 2);
@@ -397,7 +422,13 @@ impl Sistema {
                         (tile & !1) * 32 + by * 1024 + bx * 64
                     };
                     let c = self.vram_objeto(motor, dir + ((ty & 7) * 8 + (tx & 7)) as u32) as usize;
-                    if c == 0 { None } else { Some(self.paleta(motor, true, c)) }
+                    if c == 0 {
+                        None
+                    } else if dispcnt & 0x8000_0000 != 0 {
+                        self.paleta_ext_objeto(motor, paleta_idx, c)
+                    } else {
+                        Some(self.paleta(motor, true, c))
+                    }
                 } else {
                     let dir = if mapeo_1d {
                         tile * limite + (by * (w as u32 / 8) + bx) * 32
