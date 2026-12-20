@@ -100,6 +100,7 @@ pub struct Sistema {
     pub ciclos_bus: u64,
     pub hblank_flag: bool,
     pub halt7: bool,
+    pub parar: bool,
     pub flash: Vec<u8>,
     pub flash_wel: bool,
     pub spi_cmd: u8,
@@ -175,6 +176,7 @@ impl Sistema {
             ciclos_bus: 0,
             hblank_flag: false,
             halt7: false,
+            parar: false,
             flash: Vec::new(),
             flash_wel: false,
             spi_cmd: 0,
@@ -328,7 +330,7 @@ impl Sistema {
         }
     }
     fn escribir_byte9(&mut self, a: u32, v: u8) {
-        if a >> 2 == 0x0218_0498 >> 2 && std::env::var("WATCH").is_ok() {
+        if a >> 2 == 0x022a_cc04 >> 2 && std::env::var("WATCH").is_ok() {
             eprintln!("ARM9 escribe {:08x} <- {:02x}", a, v);
         }
         if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
@@ -393,7 +395,7 @@ impl Sistema {
         if a >> 24 == 2 && self.traza.is_some() {
             *self.traza.as_mut().unwrap().entry((7, a, true)).or_insert(0) += 1;
         }
-        if a >> 2 == 0x0218_0498 >> 2 && std::env::var("WATCH").is_ok() {
+        if a >> 2 == 0x022a_cc04 >> 2 && std::env::var("WATCH").is_ok() {
             eprintln!("ARM7 escribe {:08x} <- {:02x}", a, v);
         }
         match a >> 24 {
@@ -462,7 +464,7 @@ impl Bus for Bus9<'_> {
         if a >> 24 == 4 {
             return self.0.io_escribir32(0, a, v);
         }
-        if a == 0x0218_0498 && std::env::var("WATCH").is_ok() {
+        if a == 0x022a_cc04 && std::env::var("WATCH").is_ok() {
             eprintln!("ARM9 escribe32 {:08x} <- {:08x}", a, v);
         }
         if a >> 24 == 2 {

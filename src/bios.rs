@@ -180,7 +180,9 @@ pub fn llamar<B: Bus>(b: &mut B, c: &mut Cpu, n: u8, es9: bool, flags_irq: u32, 
             true
         }
         _ => {
-            let _ = es9;
+            if std::env::var("TRAZA_SWI").is_ok() {
+                eprintln!("SWI {:#x} no implementada (ARM{}) r0={:x} r1={:x}", n, if es9 { 9 } else { 7 }, c.r[0], c.r[1]);
+            }
             false
         }
     }

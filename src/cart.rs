@@ -24,6 +24,9 @@ impl Sistema {
             n => 0x100usize << n,
         };
         let cmd = self.cart_cmd;
+        if std::env::var("TRAZA_CART").is_ok() {
+            eprintln!("CART cmd={:02x?} tam={} cnt={:08x}", cmd, tam, self.rom_cnt);
+        }
         self.cart_buf.clear();
         let mut bytes = vec![0xFFu8; tam];
         match cmd[0] {

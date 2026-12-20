@@ -17,12 +17,14 @@ pub struct Nds {
     pub cuadros: u64,
     pub anillo9: std::collections::VecDeque<(u32, [u32; 16], u32)>,
     pub depurar: bool,
+    pub parar_en: Option<u32>,
+    pub hist_r5: Vec<(u32, [u32; 16])>,
     pub parada: bool,
 }
 
 impl Nds {
     pub fn nuevo() -> Nds {
-        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, parada: false }
+        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, parar_en: None, hist_r5: Vec::new(), parada: false }
     }
 
     pub fn cargar(&mut self, rom: Vec<u8>) -> Result<(), String> {
@@ -37,9 +39,18 @@ impl Nds {
             if self.depurar && !self.parada {
                 let pc = self.c9.r[15].wrapping_sub(if self.c9.cpsr & 0x20 != 0 { 4 } else { 8 });
                 let op = if self.c9.cpsr & 0x20 != 0 { crate::Bus::leer16(&mut Bus9(&mut self.sis), pc) as u32 } else { crate::Bus::leer32(&mut Bus9(&mut self.sis), pc) };
+                if self.hist_r5.last().map_or(true, |x| x.1[5] != self.c9.r[5]) {
+                    self.hist_r5.push((pc, self.c9.r));
+                }
                 self.anillo9.push_back((pc, self.c9.r, op));
-                if self.anillo9.len() > 40 {
+                if self.anillo9.len() > 120 {
                     self.anillo9.pop_front();
+                }
+                if Some(pc) == self.parar_en {
+                    self.parada = true;
+                }
+                if self.sis.parar {
+                    self.parada = true;
                 }
                 let valido = (0x0200_0000..0x0240_0000).contains(&pc) || pc >= 0xFFFF_0000 || (0x027E_0000..0x0280_0000).contains(&pc) || pc < 0x0200_0000;
                 if !valido {

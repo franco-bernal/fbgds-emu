@@ -139,6 +139,10 @@ impl Sistema {
         if proc == 1 && off == 0x300 {
             return;
         }
+        if (0x1A8..0x1B0).contains(&off) {
+            self.cart_cmd[off - 0x1A8] = v;
+            return;
+        }
         if proc == 1 && a & 0x1FFF == 0x301 {
             if v >> 6 == 2 {
                 self.halt7 = true;
@@ -258,6 +262,12 @@ impl Sistema {
         }
         // Registros de DMA
         if (0x0B0..0x0E0).contains(&off) {
+            if false {
+                self.parar = true;
+            }
+            if std::env::var("TRAZA_DMA").is_ok() {
+                eprintln!("DMA{} reg {:03x} <- {:04x}", proc, off, v);
+            }
             let n = (off - 0x0B0) / 12;
             let campo = (off - 0x0B0) % 12;
             let d = &mut self.dma[proc][n];
@@ -279,6 +289,8 @@ impl Sistema {
                         let timing = if proc == 0 { (v >> 11) & 7 } else { (v >> 12) & 3 };
                         if timing == 0 {
                             self.dma_ejecutar(proc, n);
+                        } else if (proc == 0 && timing == 5) || (proc == 1 && timing == 2) {
+                            self.dma_cartucho();
                         }
                     }
                 }
