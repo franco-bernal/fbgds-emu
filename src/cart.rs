@@ -71,8 +71,11 @@ impl Sistema {
 
     fn cart_terminar(&mut self) {
         self.rom_cnt &= !(0x8000_0000 | 0x0080_0000);
-        if self.rom_cnt & 0x4000_0000 != 0 {
-            let proc = if crate::sistema::leer_io16(&self.io9, 0x204) & 0x0800 != 0 { 1 } else { 0 };
+        // La interrupción de «transferencia terminada» se habilita con el bit 14 de AUXSPICNT (0x040001A0) del
+        // procesador dueño de la ranura (EXMEMCNT bit 11); el bit 30 de ROMCTRL es el sentido de los datos.
+        let proc = if crate::sistema::leer_io16(&self.io9, 0x204) & 0x0800 != 0 { 1 } else { 0 };
+        let auxspicnt = crate::sistema::leer_io16(if proc == 0 { &self.io9 } else { &self.io7 }, 0x1A0);
+        if auxspicnt & 0x4000 != 0 {
             self.pedir_irq(proc, IRQ_CART);
         }
     }
