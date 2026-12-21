@@ -603,8 +603,8 @@ impl Sistema {
                 continue; // desactivado
             }
             let modo = (a0 >> 10) & 3;
-            if modo == 2 || modo == 3 {
-                continue; // ventana de objetos y mapa de bits: pendiente
+            if modo == 2 {
+                continue; // ventana de objetos: pendiente
             }
             let forma = ((a0 >> 14) & 3) as usize;
             if forma == 3 {
@@ -672,7 +672,19 @@ impl Sistema {
                     0
                 };
                 let _ = numero;
-                let c = if color256 {
+                let c = if modo == 3 {
+                    // objeto de mapa de bits: color directo de 16 bits, bit 15 = opaco
+                    let (base, paso) = if dispcnt & 0x40 != 0 {
+                        ((tile << (7 + ((dispcnt >> 22) & 1))) as u32, (w * 2) as u32)
+                    } else if dispcnt & 0x20 != 0 {
+                        (((tile & 0x1F) * 0x10 + (tile & 0x3E0) * 0x80) as u32, 512u32)
+                    } else {
+                        (((tile & 0xF) * 0x10 + (tile & 0x3F0) * 0x80) as u32, 256u32)
+                    };
+                    let dir = base + ty as u32 * paso + tx as u32 * 2;
+                    let c16 = self.vram_objeto(motor, dir) as u16 | (self.vram_objeto(motor, dir + 1) as u16) << 8;
+                    if c16 & 0x8000 == 0 { None } else { Some(bgr555(c16)) }
+                } else if color256 {
                     let dir = if mapeo_1d {
                         tile * limite + (by * (w as u32 / 8) + bx) * 64
                     } else {

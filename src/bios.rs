@@ -20,7 +20,7 @@ pub fn llamar<B: Bus>(b: &mut B, c: &mut Cpu, n: u8, es9: bool, flags_irq: u32, 
         }
         0x04 | 0x05 => {
             // IntrWait / VBlankIntrWait: se repite la instrucción hasta que el controlador del juego ponga el bit
-            let (descartar, mascara) = if n == 5 { (1, 1) } else { (c.r[0], c.r[1]) };
+            let (descartar, mascara) = if c.esperando { (0, c.r[1]) } else if n == 5 { (1, 1) } else { (c.r[0], c.r[1]) };
             let dir = flags_irq;
             let mut v = b.leer32(dir);
             if descartar != 0 {
@@ -30,9 +30,11 @@ pub fn llamar<B: Bus>(b: &mut B, c: &mut Cpu, n: u8, es9: bool, flags_irq: u32, 
             if v & mascara != 0 {
                 b.escribir32(dir, v & !mascara);
                 c.r[0] = 0;
+                c.esperando = false;
                 return true;
             }
             c.r[0] = 0; // en las repeticiones no se vuelven a descartar
+            c.esperando = true;
             c.r[1] = mascara;
             // la espera debe poder despertar con la IRQ: se activa IME y se detiene
             b.escribir32(0x0400_0208, 1);

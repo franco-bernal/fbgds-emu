@@ -21,6 +21,7 @@ fn main() {
                 else if v.len() == 3 && f == v[0] + 10 { n.toque(None); }
             }
         }
+        if std::env::var("ALT").is_ok() { n.sis.sin_dibujo = f % 2 == 0; }
         n.cuadro();
         if cada > 0 && f % cada == cada - 1 || f == total - 1 {
             let mut out = Vec::new();

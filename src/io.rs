@@ -116,7 +116,7 @@ impl Sistema {
         if a >> 20 == 0x041 {
             return;
         }
-        if proc == 0 && a == 0x0400_0400 {
+        if proc == 0 && (a & !0x3F) == 0x0400_0400 {
             self.gx.escribir_fifo(v);
             self.gx_revisar();
             return;
@@ -135,7 +135,7 @@ impl Sistema {
         self.io_escribir16(proc, a + 2, (v >> 16) as u16);
     }
 
-    /// Si el motor 3D recibió SWAP_BUFFERS, dibuja la escena.
+    /// Si el motor 3D recibió SWAP_BUFFERS, deja la escena en espera hasta el siguiente VBlank.
     fn gx_revisar(&mut self) {
         if self.gx.swap_pendiente {
             self.gx.swap_pendiente = false;
@@ -143,17 +143,32 @@ impl Sistema {
                 self.gx.descartar();
                 return;
             }
-            let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal };
-            let d3 = u32::from_le_bytes([self.io9[0x60], self.io9[0x61], self.io9[0x62], self.io9[0x63]]);
-            let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
-            #[cfg(not(target_arch = "wasm32"))]
-            let t0 = std::time::Instant::now();
-            self.gx.renderizar(&mem, d3, cc);
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.perf[2] += t0.elapsed().as_nanos() as u64;
-            }
+            self.gx.tomar_swap();
         }
+    }
+
+    /// Al empezar el VBlank se dibuja la escena que pidió el juego con SWAP_BUFFERS.
+    pub fn gx_vblank(&mut self) {
+        if !self.gx.swap_listo {
+            return;
+        }
+        if self.sin_dibujo {
+            let _ = self.gx.sacar_swap();
+            self.gx.descartar();
+            return;
+        }
+        let guardada = self.gx.sacar_swap();
+        let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal };
+        let d3 = u32::from_le_bytes([self.io9[0x60], self.io9[0x61], self.io9[0x62], self.io9[0x63]]);
+        let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = std::time::Instant::now();
+        self.gx.renderizar(&mem, d3, cc);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.perf[2] += t0.elapsed().as_nanos() as u64;
+        }
+        self.gx.restaurar_lista(guardada);
     }
 
     /// La interrupción de la cola de geometría es de nivel: mientras la cola esté «menos de media» o «vacía»

@@ -30,6 +30,8 @@ pub struct Cpu {
     pub saltado: bool,
     /// El último salto fue hacia atrás y corto (posible bucle de espera).
     pub atras: bool,
+    /// Dentro de una espera IntrWait/VBlankIntrWait (las repeticiones no vuelven a descartar la bandera).
+    pub esperando: bool,
     pub detenido: bool,
     pub ciclos_paso: u32,
     pub v5: bool,
@@ -50,6 +52,7 @@ impl Cpu {
             usr_r: [0; 5],
             saltado: false,
             atras: false,
+            esperando: false,
             detenido: false,
             ciclos_paso: 0,
             v5,

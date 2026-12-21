@@ -68,7 +68,7 @@ struct Sv {
 }
 
 #[derive(Clone)]
-struct Poligono {
+pub struct Poligono {
     n: usize,
     v: [Sv; 10],
     attr: u32,
@@ -147,6 +147,8 @@ pub struct Gx {
     n_verts: usize,
     // escena
     lista: Vec<Poligono>,
+    lista_swap: Vec<Poligono>,
+    pub swap_listo: bool,
     pub swap_pendiente: bool,
     pub swap_param: u32,
     pub fb: Vec<u32>,
@@ -243,6 +245,8 @@ impl Gx {
             cola: Vec::new(),
             n_verts: 0,
             lista: Vec::new(),
+            lista_swap: Vec::new(),
+            swap_listo: false,
             swap_pendiente: false,
             swap_param: 0,
             fb: vec![0; ANCHO * ALTO],
@@ -678,6 +682,23 @@ impl Gx {
     /// Descarta la escena sin dibujarla.
     pub fn descartar(&mut self) {
         self.lista.clear();
+    }
+
+    /// SWAP_BUFFERS: la escena queda a la espera; se dibuja en el siguiente VBlank (como en la consola).
+    pub fn tomar_swap(&mut self) {
+        self.lista_swap = std::mem::take(&mut self.lista);
+        self.swap_listo = true;
+    }
+
+    /// Pone la escena en espera como lista activa y devuelve la que había (para restaurarla tras renderizar).
+    pub fn sacar_swap(&mut self) -> Vec<Poligono> {
+        self.swap_listo = false;
+        let nueva = std::mem::take(&mut self.lista_swap);
+        std::mem::replace(&mut self.lista, nueva)
+    }
+
+    pub fn restaurar_lista(&mut self, l: Vec<Poligono>) {
+        self.lista = l;
     }
 
     pub fn renderizar(&mut self, mem: &MemTex, disp3dcnt: u32, clear_color: u32) {

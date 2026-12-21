@@ -11,6 +11,7 @@ const CICLOS_BUS_LINEA: u32 = 2130;
 
 pub struct Nds {
     pub sis: Sistema,
+    powcnt_cuadro: u16,
     pub c9: Cpu,
     pub c7: Cpu,
     pub cargada: bool,
@@ -28,7 +29,7 @@ pub struct Nds {
 
 impl Nds {
     pub fn nuevo() -> Nds {
-        Nds { sis: Sistema::nuevo(), c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, llamadas: Vec::new(), lr_prev: 0, pc_prev: 0, parar_en: None, anillo7: Default::default(), hist_r5: Vec::new(), parada: false }
+        Nds { sis: Sistema::nuevo(), powcnt_cuadro: 0x820F, c9: Cpu::nuevo(true, 0xFFFF_0000), c7: Cpu::nuevo(false, 0), cargada: false, cuadros: 0, anillo9: Default::default(), depurar: false, llamadas: Vec::new(), lr_prev: 0, pc_prev: 0, parar_en: None, anillo7: Default::default(), hist_r5: Vec::new(), parada: false }
     }
 
     pub fn cargar(&mut self, rom: Vec<u8>) -> Result<(), String> {
@@ -176,12 +177,14 @@ impl Nds {
         if v == 0 {
             self.sis.vblank_flag = false;
             self.sis.video_inicio_cuadro();
+            self.powcnt_cuadro = self.sis.powcnt1;
             if self.sis.io9[0x603] & 0xC0 != 0 {
                 self.sis.pedir_irq(0, crate::io::IRQ_GEOMETRIA);
             }
         }
         if v == ALTO as u32 {
             self.sis.vblank_flag = true;
+            self.sis.gx_vblank();
             for p in 0..2 {
                 if self.sis.dispstat[p] & 8 != 0 {
                     self.sis.pedir_irq(p, crate::io::IRQ_VBLANK);
@@ -255,7 +258,7 @@ impl Nds {
     }
     /// Cuál motor va arriba lo decide POWCNT1 bit 15 (1 = A arriba).
     fn pantalla(&self, arriba: bool) -> &[u32] {
-        let a_arriba = self.sis.powcnt1 & 0x8000 != 0;
+        let a_arriba = self.powcnt_cuadro & 0x8000 != 0;
         if a_arriba == arriba {
             &self.sis.video.a
         } else {
