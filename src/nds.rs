@@ -34,6 +34,8 @@ impl Nds {
     pub fn cargar(&mut self, rom: Vec<u8>) -> Result<(), String> {
         *self = Nds::nuevo();
         crate::boot::arrancar(&mut self.sis, &mut self.c9, &mut self.c7, rom)?;
+        let codigo: Vec<u8> = self.sis.rom.get(0x0C..0x10).map(|c| c.to_vec()).unwrap_or_default();
+        self.sis.guardado = crate::backup::Flash::para_juego(&codigo);
         self.cargada = true;
         Ok(())
     }
