@@ -128,6 +128,7 @@ impl Sistema {
         }
         if a & 0x1FFF == 0x214 {
             self.iff[proc] &= !v; // IF: escribir 1 apaga el bit
+            self.nivel_gx(proc);
             return;
         }
         self.io_escribir16(proc, a, v as u16);
@@ -152,6 +153,14 @@ impl Sistema {
             {
                 self.perf[2] += t0.elapsed().as_nanos() as u64;
             }
+        }
+    }
+
+    /// La interrupción de la cola de geometría es de nivel: mientras la cola esté «menos de media» o «vacía»
+    /// (la nuestra siempre lo está) el bit vuelve a activarse tras reconocerlo.
+    fn nivel_gx(&mut self, proc: usize) {
+        if proc == 0 && self.io9[0x603] & 0xC0 != 0 {
+            self.iff[0] |= 1 << IRQ_GEOMETRIA;
         }
     }
 
@@ -194,6 +203,7 @@ impl Sistema {
         if off & !1 == 0x214 {
             let m = (v as u32) << ((a & 1) * 8);
             self.iff[proc] &= !m;
+            self.nivel_gx(proc);
             return;
         }
         self.io_escribir16(proc, a & !1, nuevo);
@@ -238,10 +248,12 @@ impl Sistema {
             }
             0x214 => {
                 self.iff[proc] &= !(v as u32);
+                self.nivel_gx(proc);
                 return;
             }
             0x216 => {
                 self.iff[proc] &= !((v as u32) << 16);
+                self.nivel_gx(proc);
                 return;
             }
             0x100 | 0x104 | 0x108 | 0x10C => {

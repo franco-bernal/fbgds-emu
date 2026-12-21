@@ -709,6 +709,9 @@ impl Gx {
                 if alfa == 0 {
                     continue; // modo alambre: no se dibuja
                 }
+                if (p.attr >> 4) & 3 == 3 {
+                    continue; // polígonos de sombra: requieren la plantilla (stencil), aún sin implementar
+                }
                 let translucido = alfa < 31;
                 if (pasada == 1) != translucido {
                     continue;

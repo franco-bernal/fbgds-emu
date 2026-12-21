@@ -286,8 +286,10 @@ impl Sistema {
                     (2, 4) => self.pag_bg_b[p as usize % 8] = off,
                     (3, 4) => self.pag_obj_b[p as usize % 8] = off,
                     (4, 4) => {
-                        self.ext_bg[0][(p as usize * 2) % 4] = off;
-                        self.ext_bg[0][(p as usize * 2 + 1) % 4] = off + 0x2000;
+                        if p < 2 {
+                            self.ext_bg[0][(p as usize * 2) % 4] = off;
+                            self.ext_bg[0][(p as usize * 2 + 1) % 4] = off + 0x2000;
+                        }
                     }
                     (4, 1) => self.pag_bg_a[p as usize % 32] = off,
                     (4, 2) => self.pag_obj_a[p as usize % 16] = off,
@@ -313,11 +315,11 @@ impl Sistema {
                     }
                     (8, 3) => self.ext_obj[1] = off,
                     (5 | 6, 1) => {
-                        let i = ((ofs & 1) * 0x4000 / 0x4000 + (ofs & 2) * 0x10000 / 0x4000) as usize;
+                        let i = ((ofs & 1) * 0x4000 / 0x4000 + (ofs & 2) * 2) as usize;
                         self.pag_bg_a[i % 32] = off;
                     }
                     (5 | 6, 2) => {
-                        let i = ((ofs & 1) + (ofs & 2) * 4) as usize;
+                        let i = ((ofs & 1) + (ofs & 2) * 2) as usize;
                         self.pag_obj_a[i % 16] = off;
                     }
                     (7, 1) => self.pag_bg_b[(p as usize) % 8] = off,

@@ -229,22 +229,25 @@ impl Sistema {
                 fondos[0].copy_from_slice(f);
                 continue;
             }
-            let afin = match (modo_bg, bg) {
-                (0, _) => false,
-                (1, 3) | (2, 2) | (2, 3) | (3, 3) | (4, 2) | (4, 3) | (5, 2) | (5, 3) => true,
-                (6, 2) => true,
-                (1, _) | (2, _) | (3, _) | (4, _) | (5, _) | (6, _) => false,
-                _ => false,
+            // Tipo de fondo según el modo (GBATEK): 0 texto, 1 afín (mapa de 8 bits), 2 extendido, 3 mapa de bits grande
+            let tipo = match (modo_bg, bg) {
+                (1, 3) | (2, 2) | (2, 3) | (4, 2) => 1,
+                (3, 3) | (4, 3) | (5, 2) | (5, 3) => 2,
+                (6, 2) => 3,
+                _ => 0,
             };
-            if (modo_bg == 3 && bg == 3) || (modo_bg == 4 && bg == 3) || (modo_bg == 5 && bg >= 2) || (modo_bg == 6 && bg == 2) {
-                self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true);
-            } else if afin {
-                let cnt = self.reg16(motor, 0x08 + bg * 2);
-                // en los modos «extendidos» el fondo es de tipo mapa de bits si BGCNT bit 7 está activo
-                let ext_bitmap = cnt & 0x80 != 0;
-                self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], ext_bitmap);
-            } else {
-                self.linea_texto(motor, bg, y, dispcnt, &mut fondos[bg]);
+            match tipo {
+                0 => self.linea_texto(motor, bg, y, dispcnt, &mut fondos[bg]),
+                1 => self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, false),
+                2 => {
+                    let cnt = self.reg16(motor, 0x08 + bg * 2);
+                    if cnt & 0x80 != 0 {
+                        self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false);
+                    } else {
+                        self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, true);
+                    }
+                }
+                _ => self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false),
             }
         }
         let mut objetos = [(TRANSPARENTE, 4u8); ANCHO];
@@ -448,7 +451,7 @@ impl Sistema {
         }
     }
 
-    fn linea_afin(&self, motor: usize, bg: usize, y: usize, dispcnt: u32, linea: &mut [u32; ANCHO], bitmap: bool) {
+    fn linea_afin(&self, motor: usize, bg: usize, y: usize, dispcnt: u32, linea: &mut [u32; ANCHO], bitmap: bool, mapa16: bool) {
         let cnt = self.reg16(motor, 0x08 + bg * 2) as u32;
         let i = bg - 2;
         let base = 0x20 + i * 0x10;
@@ -550,6 +553,28 @@ impl Sistema {
                 }
                 px = px.rem_euclid(lado);
                 py = py.rem_euclid(lado);
+            }
+            if mapa16 {
+                let d = base_map + (((py / 8) * (lado / 8) + px / 8) * 2) as u32;
+                let e = self.vram_fondo(motor, d) as u32 | (self.vram_fondo(motor, d + 1) as u32) << 8;
+                let (mut cx, mut cy) = ((px & 7) as u32, (py & 7) as u32);
+                if e & 0x400 != 0 {
+                    cx = 7 - cx;
+                }
+                if e & 0x800 != 0 {
+                    cy = 7 - cy;
+                }
+                let c = self.vram_fondo(motor, base_car + (e & 0x3FF) * 64 + cy * 8 + cx) as usize;
+                if c != 0 {
+                    if dispcnt & 0x4000_0000 != 0 {
+                        if let Some(col) = self.paleta_ext_fondo(motor, bg, (e >> 12) as usize, c) {
+                            linea[x] = col;
+                        }
+                    } else {
+                        linea[x] = self.paleta(motor, false, c);
+                    }
+                }
+                continue;
             }
             let tile = self.vram_fondo(motor, base_map + ((py / 8) * (lado / 8) + px / 8) as u32) as u32;
             let c = self.vram_fondo(motor, base_car + tile * 64 + ((py & 7) * 8 + (px & 7)) as u32) as usize;
