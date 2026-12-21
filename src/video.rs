@@ -12,11 +12,13 @@ pub struct Video {
     /// Punto de referencia afín de cada fondo (BG2 y BG3) por motor.
     pub ref_x: [[i32; 2]; 2],
     pub ref_y: [[i32; 2]; 2],
+    /// Paletas ya convertidas: [motor * 512 + (objetos ? 256 : 0) + índice]
+    pub pal_cache: Vec<u32>,
 }
 
 impl Video {
     pub fn nuevo() -> Video {
-        Video { a: vec![0xFF00_0000; ANCHO * ALTO], b: vec![0xFF00_0000; ANCHO * ALTO], ref_x: [[0; 2]; 2], ref_y: [[0; 2]; 2] }
+        Video { a: vec![0xFF00_0000; ANCHO * ALTO], b: vec![0xFF00_0000; ANCHO * ALTO], ref_x: [[0; 2]; 2], ref_y: [[0; 2]; 2], pal_cache: vec![0; 1024] }
     }
 }
 
@@ -70,9 +72,17 @@ impl Sistema {
         let o = base as usize + paleta * 512 + c * 2;
         Some(bgr555(self.vram[o] as u16 | (self.vram[o + 1] as u16) << 8))
     }
+    #[inline]
     fn paleta(&self, motor: usize, objeto: bool, i: usize) -> u32 {
-        let o = motor * 0x400 + if objeto { 0x200 } else { 0 } + i * 2;
-        bgr555(self.pal[o] as u16 | (self.pal[o + 1] as u16) << 8)
+        self.video.pal_cache[motor * 512 + if objeto { 256 } else { 0 } + (i & 255)]
+    }
+    fn reconstruir_paletas(&mut self) {
+        for i in 0..1024 {
+            let o = i * 2;
+            let c = self.pal[o] as u16 | (self.pal[o + 1] as u16) << 8;
+            self.video.pal_cache[i] = bgr555(c);
+        }
+        self.pal_sucia = false;
     }
 
     /// Reinicia los puntos de referencia afines al empezar un cuadro.
@@ -90,8 +100,13 @@ impl Sistema {
 
     /// Dibuja la línea `y` de los dos motores.
     pub fn video_linea(&mut self, y: usize) {
-        for motor in 0..2 {
-            self.linea_motor(motor, y);
+        if self.pal_sucia {
+            self.reconstruir_paletas();
+        }
+        if !self.sin_dibujo {
+            for motor in 0..2 {
+                self.linea_motor(motor, y);
+            }
         }
         // avance de los puntos de referencia afines
         for m in 0..2 {
@@ -180,27 +195,40 @@ impl Sistema {
             self.linea_objetos(motor, y, dispcnt, &mut objetos);
         }
         let fondo = self.paleta(motor, false, 0);
-        for x in 0..ANCHO {
-            let mut elegido = fondo;
-            let mut encontrado = false;
-            for p in 0..4u8 {
-                if objetos[x].0 != TRANSPARENTE && objetos[x].1 == p {
-                    elegido = objetos[x].0;
-                    encontrado = true;
-                    break;
-                }
-                for bg in 0..4 {
-                    if prio[bg] == p && fondos[bg][x] != TRANSPARENTE {
-                        elegido = fondos[bg][x];
-                        encontrado = true;
-                        break;
+        for p in salida.iter_mut() {
+            *p = fondo;
+        }
+        // de menor a mayor prioridad; a igual prioridad el objeto queda sobre los fondos y el fondo 0 sobre el 3
+        for p in (0..4u8).rev() {
+            for bg in (0..4).rev() {
+                if prio[bg] == p && dispcnt & (0x100 << bg) != 0 {
+                    let f = &fondos[bg];
+                    for x in 0..ANCHO {
+                        if f[x] != TRANSPARENTE {
+                            salida[x] = f[x];
+                        }
                     }
                 }
-                if encontrado {
-                    break;
+            }
+            if dispcnt & 0x1000 != 0 {
+                for x in 0..ANCHO {
+                    if objetos[x].0 != TRANSPARENTE && objetos[x].1 == p {
+                        salida[x] = objetos[x].0;
+                    }
                 }
             }
-            salida[x] = elegido;
+        }
+    }
+
+    /// Trozo de VRAM de fondos desde `off` hasta el final de su página de 16 KB.
+    #[inline]
+    fn trozo_fondo(&self, motor: usize, off: u32) -> Option<&[u8]> {
+        let base = if motor == 0 { self.pag_bg_a[((off >> 14) & 31) as usize] } else { self.pag_bg_b[((off >> 14) & 7) as usize] };
+        if base == u32::MAX {
+            None
+        } else {
+            let o = (off & 0x3FFF) as usize;
+            Some(&self.vram[base as usize + o..base as usize + 0x4000])
         }
     }
 
@@ -214,9 +242,14 @@ impl Sistema {
         let tam = (cnt >> 14) & 3;
         let ancho_mapa = if tam & 1 != 0 { 512 } else { 256 };
         let alto_mapa = if tam & 2 != 0 { 512 } else { 256 };
-        let py = (y as u32 + vofs) % alto_mapa;
-        for x in 0..ANCHO {
-            let px = (x as u32 + hofs) % ancho_mapa;
+        let py = (y as u32 + vofs) & (alto_mapa - 1);
+        let ext = dispcnt & 0x4000_0000 != 0;
+        let ranura = if bg < 2 && cnt & 0x2000 != 0 { bg + 2 } else { bg };
+        let mut x = 0usize;
+        let mut px = hofs & (ancho_mapa - 1);
+        while x < ANCHO {
+            let ix = (px & 7) as usize;
+            let n = (8 - ix).min(ANCHO - x);
             let mut bloque = 0;
             if px >= 256 {
                 bloque += 1;
@@ -224,39 +257,47 @@ impl Sistema {
             if py >= 256 {
                 bloque += if ancho_mapa == 512 { 2 } else { 1 };
             }
-            let tx = (px & 255) / 8;
-            let ty = (py & 255) / 8;
+            let tx = (px & 255) >> 3;
+            let ty = (py & 255) >> 3;
             let dir = base_map + bloque * 0x800 + (ty * 32 + tx) * 2;
-            let entrada = self.vram_fondo(motor, dir) as u32 | (self.vram_fondo(motor, dir + 1) as u32) << 8;
-            let tile = entrada & 0x3FF;
-            let mut cx = px & 7;
-            let mut cy = py & 7;
-            if entrada & 0x400 != 0 {
-                cx = 7 - cx;
-            }
-            if entrada & 0x800 != 0 {
-                cy = 7 - cy;
-            }
-            if color256 {
-                let c = self.vram_fondo(motor, base_car + tile * 64 + cy * 8 + cx) as usize;
-                if c != 0 {
-                    if dispcnt & 0x4000_0000 != 0 {
-                        // paleta extendida: ranura = fondo (BG0/BG1 pueden pasar a 2/3 con el bit 13)
-                        let ranura = if bg < 2 && cnt & 0x2000 != 0 { bg + 2 } else { bg };
-                        if let Some(col) = self.paleta_ext_fondo(motor, ranura, (entrada >> 12) as usize, c) {
-                            linea[x] = col;
+            if let Some(m) = self.trozo_fondo(motor, dir) {
+                let entrada = m[0] as u32 | (m[1] as u32) << 8;
+                let tile = entrada & 0x3FF;
+                let mut cy = py & 7;
+                if entrada & 0x800 != 0 {
+                    cy = 7 - cy;
+                }
+                let hflip = entrada & 0x400 != 0;
+                if color256 {
+                    if let Some(t) = self.trozo_fondo(motor, base_car + tile * 64 + cy * 8) {
+                        for k in 0..n {
+                            let cx = if hflip { 7 - (ix + k) } else { ix + k };
+                            let c = t[cx] as usize;
+                            if c != 0 {
+                                if ext {
+                                    if let Some(col) = self.paleta_ext_fondo(motor, ranura, (entrada >> 12) as usize, c) {
+                                        linea[x + k] = col;
+                                    }
+                                } else {
+                                    linea[x + k] = self.paleta(motor, false, c);
+                                }
+                            }
                         }
-                    } else {
-                        linea[x] = self.paleta(motor, false, c);
+                    }
+                } else if let Some(t) = self.trozo_fondo(motor, base_car + tile * 32 + cy * 4) {
+                    let pb = (entrada >> 12) as usize * 16;
+                    for k in 0..n {
+                        let cx = if hflip { 7 - (ix + k) } else { ix + k };
+                        let b = t[cx >> 1];
+                        let c = if cx & 1 != 0 { b >> 4 } else { b & 15 } as usize;
+                        if c != 0 {
+                            linea[x + k] = self.paleta(motor, false, pb + c);
+                        }
                     }
                 }
-            } else {
-                let b = self.vram_fondo(motor, base_car + tile * 32 + cy * 4 + cx / 2);
-                let c = if cx & 1 != 0 { b >> 4 } else { b & 15 } as usize;
-                if c != 0 {
-                    linea[x] = self.paleta(motor, false, (entrada >> 12) as usize * 16 + c);
-                }
             }
+            x += n;
+            px = (px + n as u32) & (ancho_mapa - 1);
         }
     }
 
@@ -280,6 +321,48 @@ impl Sistema {
             };
             let base_map = ((cnt >> 8) & 31) * 0x4000;
             let directo = cnt & 4 != 0;
+            if pa == 256 && pc == 0 {
+                // sin rotación ni escala: la línea es un tramo recto del mapa de bits
+                let mut py = ry >> 8;
+                if py < 0 || py >= h {
+                    if !envolver {
+                        return;
+                    }
+                    py = py.rem_euclid(h);
+                }
+                let px0 = rx >> 8;
+                let bpp = if directo { 2 } else { 1 };
+                let mut x = 0i32;
+                while x < ANCHO as i32 {
+                    let mut px = px0 + x;
+                    if px < 0 || px >= w {
+                        if !envolver {
+                            if px < 0 {
+                                x += -px;
+                                continue;
+                            }
+                            break;
+                        }
+                        px = px.rem_euclid(w);
+                    }
+                    let tramo = (ANCHO as i32 - x).min(w - px);
+                    let dir = base_map + ((py * w + px) * bpp) as u32;
+                    if let Some(m) = self.trozo_fondo(motor, dir) {
+                        for k in 0..tramo as usize {
+                            if directo {
+                                let c = m[k * 2] as u16 | (m[k * 2 + 1] as u16) << 8;
+                                if c & 0x8000 != 0 {
+                                    linea[x as usize + k] = bgr555(c);
+                                }
+                            } else if m[k] != 0 {
+                                linea[x as usize + k] = self.paleta(motor, false, m[k] as usize);
+                            }
+                        }
+                    }
+                    x += tramo;
+                }
+                return;
+            }
             for x in 0..ANCHO {
                 let (mut px, mut py) = (rx >> 8, ry >> 8);
                 rx += pa;

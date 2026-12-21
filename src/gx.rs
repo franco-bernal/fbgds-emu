@@ -122,6 +122,8 @@ pub struct Gx {
     pila_pos: Vec<(Mat, Mat)>,
     pila_tex: Mat,
     sp: usize,
+    clip: Mat,
+    clip_sucia: bool,
     // atributos
     color: [f32; 3],
     s: f32,
@@ -219,6 +221,8 @@ impl Gx {
             pila_pos: vec![(identidad(), identidad()); 32],
             pila_tex: identidad(),
             sp: 0,
+            clip: identidad(),
+            clip_sucia: true,
             color: [31.0; 3],
             s: 0.0,
             t: 0.0,
@@ -337,6 +341,9 @@ impl Gx {
 
     fn ejecutar(&mut self, c: u8, p: &[u32]) {
         self.cuentas[c as usize] += 1;
+        if (0x11..=0x1C).contains(&c) {
+            self.clip_sucia = true;
+        }
         match c {
             0x10 => self.modo = p[0] & 3,
             0x11 => match self.modo {
@@ -577,7 +584,11 @@ impl Gx {
             return;
         }
         let v = [self.vx[0] as f32 / 4096.0, self.vx[1] as f32 / 4096.0, self.vx[2] as f32 / 4096.0];
-        let mv = mult(&self.proy, &self.pos);
+        if self.clip_sucia {
+            self.clip = mult(&self.proy, &self.pos);
+            self.clip_sucia = false;
+        }
+        let mv = self.clip;
         let cv = Cv {
             x: mv[0] * v[0] + mv[4] * v[1] + mv[8] * v[2] + mv[12],
             y: mv[1] * v[0] + mv[5] * v[1] + mv[9] * v[2] + mv[13],
@@ -664,6 +675,11 @@ impl Gx {
     }
 
     // ------------------------------------------------------------------ dibujo
+    /// Descarta la escena sin dibujarla.
+    pub fn descartar(&mut self) {
+        self.lista.clear();
+    }
+
     pub fn renderizar(&mut self, mem: &MemTex, disp3dcnt: u32, clear_color: u32) {
         let alfa_clear = (clear_color >> 16) & 31;
         let fondo = if alfa_clear > 0 {

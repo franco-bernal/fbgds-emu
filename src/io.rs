@@ -34,9 +34,11 @@ impl Sistema {
     // ------------------------------------------------------------------ lecturas
     pub fn io_leer32(&mut self, proc: usize, a: u32) -> u32 {
         if a == 0x0410_0000 {
+            self.escr = self.escr.wrapping_add(1);
             return self.fifo_recibir(proc);
         }
         if a == 0x0410_0010 {
+            self.escr = self.escr.wrapping_add(1);
             return self.cart_leer_dato();
         }
         if a >> 20 == 0x041 {
@@ -136,10 +138,20 @@ impl Sistema {
     fn gx_revisar(&mut self) {
         if self.gx.swap_pendiente {
             self.gx.swap_pendiente = false;
+            if self.sin_dibujo {
+                self.gx.descartar();
+                return;
+            }
             let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal };
             let d3 = u32::from_le_bytes([self.io9[0x60], self.io9[0x61], self.io9[0x62], self.io9[0x63]]);
             let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
+            #[cfg(not(target_arch = "wasm32"))]
+            let t0 = std::time::Instant::now();
             self.gx.renderizar(&mem, d3, cc);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.perf[2] += t0.elapsed().as_nanos() as u64;
+            }
         }
     }
 
@@ -199,7 +211,7 @@ impl Sistema {
                 return;
             }
             0x180 => {
-                if std::env::var("TRAZA_IPC").is_ok() {
+                if crate::traza("TRAZA_IPC") {
                     eprintln!("IPC{} <- {:04x}", if proc == 0 { 9 } else { 7 }, v);
                 }
                 self.ipc_sync[proc] = (self.ipc_sync[proc] & 0x000F) | (v & 0x6F00);
@@ -263,7 +275,7 @@ impl Sistema {
                 let cnt = crudo16(self.io(proc), 0x1A0);
                 if cnt & 0x8000 != 0 {
                     let r = self.guardado.transferir(v as u8, cnt & 0x40 != 0);
-                    if std::env::var("TRAZA_AUX").is_ok() {
+                    if crate::traza("TRAZA_AUX") {
                         eprintln!("AUX{} cnt={:04x} <- {:02x} -> {:02x}", proc, cnt, v as u8, r);
                     }
                     self.aux_dato = r;
@@ -312,7 +324,7 @@ impl Sistema {
             if false {
                 self.parar = true;
             }
-            if std::env::var("TRAZA_DMA").is_ok() {
+            if crate::traza("TRAZA_DMA") {
                 eprintln!("DMA{} reg {:03x} <- {:04x}", proc, off, v);
             }
             let n = (off - 0x0B0) / 12;
@@ -397,7 +409,7 @@ impl Sistema {
         }
     }
     fn fifo_enviar(&mut self, proc: usize, v: u32) {
-        if std::env::var("TRAZA_FIFO").is_ok() {
+        if crate::traza("TRAZA_FIFO") {
             eprintln!("FIFO{} envia {:08x} (cola {})", if proc == 0 { 9 } else { 7 }, v, self.fifo[proc].len());
         }
         if self.fifo_cnt[proc] & 0x8000 == 0 {
@@ -420,7 +432,7 @@ impl Sistema {
         }
         match self.fifo[otro].pop_front() {
             Some(v) => {
-                if std::env::var("TRAZA_FIFO").is_ok() { eprintln!("FIFO{} recibe {:08x}", if proc == 0 { 9 } else { 7 }, v); }
+                if crate::traza("TRAZA_FIFO") { eprintln!("FIFO{} recibe {:08x}", if proc == 0 { 9 } else { 7 }, v); }
                 self.fifo_ultimo[proc] = v;
                 if self.fifo[otro].is_empty() && self.fifo_cnt[otro] & 4 != 0 {
                     self.pedir_irq(otro, IRQ_IPC_ENVIO_VACIO);
@@ -580,7 +592,7 @@ impl Sistema {
                     let timing = if proc == 0 { (c >> 11) & 7 } else { (c >> 12) & 3 };
                     let es_cart = if proc == 0 { timing == 5 } else { timing == 2 };
                     if es_cart {
-                        if std::env::var("TRAZA_DMA").is_ok() {
+                        if crate::traza("TRAZA_DMA") {
                             let d = self.dma[proc][n];
                             eprintln!("DMA cart ch{} dst={:08x} cnt={} ctl={:04x} buf={}", n, d.destino_int, d.cuenta_int, d.control, self.cart_buf.len());
                         }

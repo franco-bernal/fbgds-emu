@@ -41,6 +41,64 @@ impl Nds {
     }
 
     fn ejecutar_cpus(&mut self, n9: u32, n7: u32) {
+        if self.depurar {
+            self.ejecutar_cpus_depurando(n9, n7);
+            return;
+        }
+        Self::correr::<0>(&mut self.sis, &mut self.c9, n9);
+        Self::correr::<1>(&mut self.sis, &mut self.c7, n7);
+    }
+
+    /// Camino rápido: ejecuta `n` instrucciones de un procesador.
+    /// - Detenido (esperando una interrupción): el resto del turno se omite, porque nada cambia hasta que acabe.
+    /// - Espera por pausa: se consume de golpe.
+    /// - Bucle de espera: si una vuelta completa deja registros y memoria idénticos, las vueltas que
+    ///   quedan de este turno también (los demás agentes solo actúan entre turnos), así que se omiten.
+    fn correr<const P: usize>(sis: &mut Sistema, c: &mut Cpu, n: u32) {
+        let mut esp: ([u32; 16], u32, u64) = ([0; 16], 0, u64::MAX);
+        let mut i = 0;
+        while i < n {
+            if c.pausa > 0 {
+                let k = c.pausa.min(n - i);
+                c.pausa -= k;
+                i += k;
+                continue;
+            }
+            let pendiente = sis.ie[P] & sis.iff[P] != 0;
+            if c.detenido {
+                if pendiente {
+                    c.detenido = false;
+                } else {
+                    break;
+                }
+            }
+            if pendiente && sis.ime[P] & 1 != 0 && c.cpsr & 0x80 == 0 {
+                if crate::traza("TRAZA_IRQ") {
+                    eprintln!("IRQ{} if={:x} ie={:x}", P, sis.iff[P], sis.ie[P]);
+                }
+                c.excepcion_irq();
+            }
+            if P == 0 {
+                c.ejecutar(&mut Bus9(sis));
+            } else {
+                c.ejecutar(&mut Bus7(sis));
+                if sis.halt7 {
+                    sis.halt7 = false;
+                    c.detenido = true;
+                }
+            }
+            i += 1;
+            if c.atras {
+                let s = (c.r, c.cpsr, sis.escr);
+                if s == esp {
+                    break;
+                }
+                esp = s;
+            }
+        }
+    }
+
+    fn ejecutar_cpus_depurando(&mut self, n9: u32, n7: u32) {
         for _ in 0..n9 {
             if self.depurar && !self.parada {
                 let pc = self.c9.r[15].wrapping_sub(if self.c9.cpsr & 0x20 != 0 { 4 } else { 8 });
@@ -94,7 +152,7 @@ impl Nds {
             }
         }
         if sis.ime[proc] & 1 != 0 && sis.ie[proc] & sis.iff[proc] != 0 && c.cpsr & 0x80 == 0 {
-            if std::env::var("TRAZA_IRQ").is_ok() {
+            if crate::traza("TRAZA_IRQ") {
                 eprintln!("IRQ{} if={:x} ie={:x}", proc, sis.iff[proc], sis.ie[proc]);
             }
             c.excepcion_irq();
@@ -139,9 +197,21 @@ impl Nds {
             }
         }
         // primera parte de la línea (zona visible)
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = std::time::Instant::now();
         self.ejecutar_cpus(INSTR9_LINEA * 256 / 355, INSTR7_LINEA * 256 / 355);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.sis.perf[0] += t0.elapsed().as_nanos() as u64;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let t1 = std::time::Instant::now();
         if (v as usize) < ALTO {
             self.sis.video_linea(v as usize);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.sis.perf[1] += t1.elapsed().as_nanos() as u64;
         }
         // blanqueo horizontal
         self.sis.hblank_flag = true;

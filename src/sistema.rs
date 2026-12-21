@@ -71,6 +71,12 @@ pub struct Sistema {
     pub ext_obj: [u32; 2],
     pub gx: crate::gx::Gx,
     pub pc_dbg: u32,
+    pub perf: [u64; 4],
+    /// Cuenta de escrituras de las CPU y lecturas con efecto (FIFO, cartucho): sirve para detectar bucles de espera.
+    pub escr: u64,
+    pub pal_sucia: bool,
+    /// Si es verdadero no se dibujan ni el 2D ni el 3D (solo se emula).
+    pub sin_dibujo: bool,
     pub tex_slot: [u32; 4],
     pub tex_pal: [u32; 8],
     pub pag_arm7: [u32; 16],
@@ -164,6 +170,10 @@ impl Sistema {
             ext_obj: [u32::MAX; 2],
             gx: crate::gx::Gx::nuevo(),
             pc_dbg: 0,
+            perf: [0; 4],
+            escr: 0,
+            pal_sucia: true,
+            sin_dibujo: false,
             tex_slot: [u32::MAX; 4],
             tex_pal: [u32::MAX; 8],
             pag_arm7: [u32::MAX; 16],
@@ -366,6 +376,76 @@ impl Sistema {
         }
     }
 
+
+    // ------------------------------------------------------------------ memoria plana (acceso rápido)
+    /// Región de memoria "plana" del ARM9 que contiene `a` (RAM, WRAM compartida, ITCM, DTCM): bloque y posición.
+    #[inline(always)]
+    fn plano9(&self, a: u32) -> Option<(&[u8], usize)> {
+        if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
+            return Some((&self.dtcm, (a - self.dtcm_base) as usize));
+        }
+        if self.itcm_activa && a < 0x0200_0000 && a < self.itcm_tam.max(0x8000) {
+            return Some((&self.itcm, (a & 0x7FFF) as usize));
+        }
+        match a >> 24 {
+            2 => Some((&self.ram, (a as usize) & (RAM - 1))),
+            3 => self.indice_wram9(a).map(|i| (&self.wram[..], i)),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn plano9_mut(&mut self, a: u32) -> Option<(&mut [u8], usize)> {
+        if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
+            return Some((&mut self.dtcm, (a - self.dtcm_base) as usize));
+        }
+        if self.itcm_activa && a < 0x0200_0000 && a < self.itcm_tam.max(0x8000) {
+            return Some((&mut self.itcm, (a & 0x7FFF) as usize));
+        }
+        match a >> 24 {
+            2 => Some((&mut self.ram, (a as usize) & (RAM - 1))),
+            3 => match self.indice_wram9(a) {
+                Some(i) => Some((&mut self.wram[..], i)),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn plano7(&self, a: u32) -> Option<(&[u8], usize)> {
+        match a >> 24 {
+            0 if a < 0x4000 => Some((&self.bios7, a as usize)),
+            2 => Some((&self.ram, (a as usize) & (RAM - 1))),
+            3 => {
+                if a < 0x0380_0000 {
+                    match self.indice_wram7(a) {
+                        Some(i) => Some((&self.wram[..], i)),
+                        None => Some((&self.wram7, (a & 0xFFFF) as usize)),
+                    }
+                } else {
+                    Some((&self.wram7, (a & 0xFFFF) as usize))
+                }
+            }
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn plano7_mut(&mut self, a: u32) -> Option<(&mut [u8], usize)> {
+        match a >> 24 {
+            2 => Some((&mut self.ram, (a as usize) & (RAM - 1))),
+            3 => {
+                if a < 0x0380_0000 {
+                    match self.indice_wram7(a) {
+                        Some(i) => Some((&mut self.wram[..], i)),
+                        None => Some((&mut self.wram7, (a & 0xFFFF) as usize)),
+                    }
+                } else {
+                    Some((&mut self.wram7, (a & 0xFFFF) as usize))
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn leer_byte9(&mut self, a: u32) -> u8 {
         if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
             return self.dtcm[(a - self.dtcm_base) as usize];
@@ -405,7 +485,10 @@ impl Sistema {
             }
             4 => self.io_escribir8(0, a, v),
             // En paleta, VRAM y OAM las escrituras de un byte se ignoran en hardware (salvo VRAM de objetos/fondos: también). Se aceptan por tolerancia.
-            5 => self.pal[(a & 0x7FF) as usize] = v,
+            5 => {
+                self.pal[(a & 0x7FF) as usize] = v;
+                self.pal_sucia = true;
+            }
             6 => {
                 if let Some(i) = self.vram9_indice(a) {
                     self.vram[i] = v;
@@ -485,47 +568,63 @@ impl Bus for Bus9<'_> {
     fn leer8(&mut self, a: u32) -> u8 {
         self.0.leer_byte9(a)
     }
+    #[inline]
     fn leer16(&mut self, a: u32) -> u16 {
         let a = a & !1;
+        if let Some((m, i)) = self.0.plano9(a) {
+            return u16::from_le_bytes([m[i], m[i + 1]]);
+        }
         if a >> 24 == 4 {
             return self.0.io_leer16(0, a);
         }
         self.0.leer_byte9(a) as u16 | (self.0.leer_byte9(a + 1) as u16) << 8
     }
+    #[inline]
     fn leer32(&mut self, a: u32) -> u32 {
         let a = a & !3;
+        if let Some((m, i)) = self.0.plano9(a) {
+            return u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+        }
         if a >> 24 == 4 {
             return self.0.io_leer32(0, a);
-        }
-        if a >> 24 == 2 && !(self.0.dtcm_activa && a.wrapping_sub(self.0.dtcm_base) < 0x4000) {
-            let i = (a as usize) & (RAM - 1);
-            return u32::from_le_bytes([self.0.ram[i], self.0.ram[i + 1], self.0.ram[i + 2], self.0.ram[i + 3]]);
         }
         self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
     }
     fn escribir8(&mut self, a: u32, v: u8) {
+        self.0.escr = self.0.escr.wrapping_add(1);
         self.0.escribir_byte9(a, v)
     }
+    #[inline]
     fn escribir16(&mut self, a: u32, v: u16) {
         let a = a & !1;
+        self.0.escr = self.0.escr.wrapping_add(1);
+        if vigilar() == 0 {
+            if let Some((m, i)) = self.0.plano9_mut(a) {
+                m[i..i + 2].copy_from_slice(&v.to_le_bytes());
+                return;
+            }
+        }
         if a >> 24 == 4 {
             return self.0.io_escribir16(0, a, v);
         }
         self.0.escribir_byte9(a, v as u8);
         self.0.escribir_byte9(a + 1, (v >> 8) as u8);
     }
+    #[inline]
     fn escribir32(&mut self, a: u32, v: u32) {
         let a = a & !3;
+        self.0.escr = self.0.escr.wrapping_add(1);
+        if vigilar() == 0 {
+            if let Some((m, i)) = self.0.plano9_mut(a) {
+                m[i..i + 4].copy_from_slice(&v.to_le_bytes());
+                return;
+            }
+        }
         if a >> 24 == 4 {
             return self.0.io_escribir32(0, a, v);
         }
         if a == vigilar() {
             eprintln!("ARM9 escribe32 {:08x} <- {:08x} pc={:08x}", a, v, self.0.pc_dbg);
-        }
-        if a >> 24 == 2 && !(self.0.dtcm_activa && a.wrapping_sub(self.0.dtcm_base) < 0x4000) {
-            let i = (a as usize) & (RAM - 1);
-            self.0.ram[i..i + 4].copy_from_slice(&v.to_le_bytes());
-            return;
         }
         self.escribir16(a, v as u16);
         self.escribir16(a + 2, (v >> 16) as u16);
@@ -547,7 +646,7 @@ impl Bus for Bus9<'_> {
     }
     fn cp15_escribir(&mut self, cn: u32, cm: u32, op2: u32, v: u32) {
         let s = &mut *self.0;
-        if std::env::var("TRAZA_CP15").is_ok() { eprintln!("CP15 c{},c{},{} <- {:08x}", cn, cm, op2, v); }
+        if crate::traza("TRAZA_CP15") { eprintln!("CP15 c{},c{},{} <- {:08x}", cn, cm, op2, v); }
         match (cn, cm, op2) {
             (1, 0, 0) => {
                 s.cp15_control = v;
@@ -572,33 +671,62 @@ impl Bus for Bus7<'_> {
     fn leer8(&mut self, a: u32) -> u8 {
         self.0.leer_byte7(a)
     }
+    #[inline]
     fn leer16(&mut self, a: u32) -> u16 {
         let a = a & !1;
+        if self.0.traza.is_none() {
+            if let Some((m, i)) = self.0.plano7(a) {
+                return u16::from_le_bytes([m[i], m[i + 1]]);
+            }
+        }
         if a >> 24 == 4 {
             return self.0.io_leer16(1, a);
         }
         self.0.leer_byte7(a) as u16 | (self.0.leer_byte7(a + 1) as u16) << 8
     }
+    #[inline]
     fn leer32(&mut self, a: u32) -> u32 {
         let a = a & !3;
+        if self.0.traza.is_none() {
+            if let Some((m, i)) = self.0.plano7(a) {
+                return u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+            }
+        }
         if a >> 24 == 4 {
             return self.0.io_leer32(1, a);
         }
         self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
     }
     fn escribir8(&mut self, a: u32, v: u8) {
+        self.0.escr = self.0.escr.wrapping_add(1);
         self.0.escribir_byte7(a, v)
     }
+    #[inline]
     fn escribir16(&mut self, a: u32, v: u16) {
         let a = a & !1;
+        self.0.escr = self.0.escr.wrapping_add(1);
+        if vigilar() == 0 && self.0.traza.is_none() {
+            if let Some((m, i)) = self.0.plano7_mut(a) {
+                m[i..i + 2].copy_from_slice(&v.to_le_bytes());
+                return;
+            }
+        }
         if a >> 24 == 4 {
             return self.0.io_escribir16(1, a, v);
         }
         self.0.escribir_byte7(a, v as u8);
         self.0.escribir_byte7(a + 1, (v >> 8) as u8);
     }
+    #[inline]
     fn escribir32(&mut self, a: u32, v: u32) {
         let a = a & !3;
+        self.0.escr = self.0.escr.wrapping_add(1);
+        if vigilar() == 0 && self.0.traza.is_none() {
+            if let Some((m, i)) = self.0.plano7_mut(a) {
+                m[i..i + 4].copy_from_slice(&v.to_le_bytes());
+                return;
+            }
+        }
         if a >> 24 == 4 {
             return self.0.io_escribir32(1, a, v);
         }

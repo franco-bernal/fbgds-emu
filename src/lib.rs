@@ -28,6 +28,8 @@ pub struct Cpu {
     pub fiq_r: [u32; 5],
     pub usr_r: [u32; 5],
     pub saltado: bool,
+    /// El último salto fue hacia atrás y corto (posible bucle de espera).
+    pub atras: bool,
     pub detenido: bool,
     pub ciclos_paso: u32,
     pub v5: bool,
@@ -47,6 +49,7 @@ impl Cpu {
             fiq_r: [0; 5],
             usr_r: [0; 5],
             saltado: false,
+            atras: false,
             detenido: false,
             ciclos_paso: 0,
             v5,
@@ -66,4 +69,16 @@ impl Cpu {
         self.r[15] = self.base_vectores.wrapping_add(vector).wrapping_add(8);
         self.detenido = false;
     }
+}
+
+/// ¿Está activa la variable de depuración `nombre`? (se lee el entorno una sola vez; en el navegador nunca)
+#[cfg(not(target_arch = "wasm32"))]
+pub fn traza(nombre: &str) -> bool {
+    use std::sync::OnceLock;
+    static ACTIVAS: OnceLock<Vec<String>> = OnceLock::new();
+    ACTIVAS.get_or_init(|| std::env::vars().map(|(k, _)| k).filter(|k| k.starts_with("TRAZA_")).collect()).iter().any(|k| k == nombre)
+}
+#[cfg(target_arch = "wasm32")]
+pub fn traza(_nombre: &str) -> bool {
+    false
 }

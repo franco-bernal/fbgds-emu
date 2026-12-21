@@ -133,6 +133,9 @@ impl Cpu {
 
     /// Salto: carga el contador de programa con el destino y vacía la «tubería».
     pub fn saltar(&mut self, dest: u32) {
+        let actual = self.r[15].wrapping_sub(if self.cpsr & 0x20 != 0 { 4 } else { 8 });
+        let d = dest & !1;
+        self.atras = d < actual && actual - d <= 0x40;
         if self.cpsr & 0x20 != 0 {
             self.r[15] = (dest & !1).wrapping_add(4);
         } else {
@@ -165,6 +168,7 @@ impl Cpu {
 
     pub fn ejecutar<B: Bus>(&mut self, b: &mut B) {
         self.saltado = false;
+        self.atras = false;
         if self.cpsr & 0x20 != 0 {
             let pc = self.r[15].wrapping_sub(4);
             let op = b.leer16(pc) as u32;

@@ -28,7 +28,7 @@ impl Sistema {
         if cmd[0] == 0xB7 {
             self.cart_log.push((cmd[1] as u32) << 24 | (cmd[2] as u32) << 16 | (cmd[3] as u32) << 8 | cmd[4] as u32);
         }
-        if std::env::var("TRAZA_CART").is_ok() {
+        if crate::traza("TRAZA_CART") {
             eprintln!("CART cmd={:02x?} tam={} cnt={:08x}", cmd, tam, self.rom_cnt);
         }
         self.cart_buf.clear();
@@ -96,7 +96,7 @@ impl Sistema {
             return;
         }
         let dispositivo = (cnt >> 8) & 3;
-        if std::env::var("TRAZA_SPI").is_ok() {
+        if crate::traza("TRAZA_SPI") {
             eprintln!("SPI cnt={:04x} dato={:02x}", cnt, v & 0xFF);
         }
         let mantener = cnt & 0x0800 != 0;

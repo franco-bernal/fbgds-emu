@@ -60,6 +60,14 @@ pub extern "C" fn ds_cuadro() {
     }
 }
 
+/// 0 = no dibuja (solo emula): para saltar el dibujo cuando el navegador va atrasado.
+#[no_mangle]
+pub extern "C" fn ds_dibujar(v: u32) {
+    if let Some(n) = m() {
+        n.sis.sin_dibujo = v == 0;
+    }
+}
+
 /// Teclas activas: bit0 A, 1 B, 2 Select, 3 Start, 4 Derecha, 5 Izquierda, 6 Arriba, 7 Abajo, 8 R, 9 L, 10 X, 11 Y.
 #[no_mangle]
 pub extern "C" fn ds_teclas(t: u32) {
