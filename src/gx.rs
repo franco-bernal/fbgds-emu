@@ -140,6 +140,9 @@ pub struct Gx {
     emi: u32,
     luz_dir: [[f32; 3]; 4],
     luz_col: [u32; 4],
+    /// tabla de brillo (comando SHININESS, 128 entradas) y si el color especular la usa (bit 15 de SPE_EMI)
+    brillo: [u8; 128],
+    brillo_usa: bool,
     // vértices
     tipo: u32,
     en_begin: bool,
@@ -155,6 +158,12 @@ pub struct Gx {
     pub swap_param: u32,
     pub fb: Vec<u32>,
     zb: Vec<f32>,
+    /// plantilla de sombras y número de polígono de cada píxel (solo si la escena tiene sombras)
+    st: Vec<u8>,
+    ib: Vec<u8>,
+    st_sucia: bool,
+    st_filas: (usize, usize),
+    hay_sombras: bool,
     cache_pal: Vec<(u32, [u32; 256])>,
     pub cnt: [u64; 8],
     pub modo_prueba: u32,
@@ -244,6 +253,8 @@ impl Gx {
             emi: 0,
             luz_dir: [[0.0; 3]; 4],
             luz_col: [0; 4],
+            brillo: [0; 128],
+            brillo_usa: false,
             tipo: 0,
             en_begin: false,
             vx: [0; 3],
@@ -257,6 +268,11 @@ impl Gx {
             swap_param: 0,
             fb: vec![0; ANCHO * ALTO],
             zb: vec![f32::INFINITY; ANCHO * ALTO],
+            st: vec![0; ANCHO * ALTO],
+            ib: vec![0; ANCHO * ALTO],
+            st_sucia: false,
+            st_filas: (ALTO, 0),
+            hay_sombras: false,
             cache_pal: Vec::new(),
             cnt: [0; 8],
             modo_prueba: 0,
@@ -509,7 +525,13 @@ impl Gx {
             }
             0x31 => {
                 self.spe = p[0] & 0x7FFF;
+                self.brillo_usa = p[0] & 0x8000 != 0;
                 self.emi = (p[0] >> 16) & 0x7FFF;
+            }
+            0x34 => {
+                for (i, w) in p.iter().take(32).enumerate() {
+                    self.brillo[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                }
             }
             0x32 => {
                 let i = (p[0] >> 30) as usize;
@@ -612,6 +634,7 @@ impl Gx {
         let emi = bgr_a_rgb(self.emi);
         let dif = bgr_a_rgb(self.dif);
         let amb = bgr_a_rgb(self.amb);
+        let spe = bgr_a_rgb(self.spe);
         let mut col = emi;
         for l in 0..4 {
             if self.attr_pend & (1 << l) == 0 {
@@ -622,6 +645,25 @@ impl Gx {
             let i = (-(d[0] * nn[0] + d[1] * nn[1] + d[2] * nn[2])).max(0.0);
             for k in 0..3 {
                 col[k] += lc[k] * dif[k] / 31.0 * i + lc[k] * amb[k] / 31.0;
+            }
+            if spe[0] + spe[1] + spe[2] > 0.0 {
+                // reflejo especular (como melonDS): vector medio entre la luz y el ojo, curva cos(2θ) y tabla de brillo opcional
+                let h = [d[0] * 0.5, d[1] * 0.5, (d[2] - 1.0) * 0.5];
+                let s = (-(h[0] * nn[0] + h[1] * nn[1] + h[2] * nn[2])).clamp(0.0, 1.0);
+                let l8 = ((s * 255.0) as i32).clamp(0, 255);
+                let mut nivel = ((l8 * l8) >> 7) - 256;
+                if nivel < 0 {
+                    nivel = 0;
+                }
+                if nivel > 255 {
+                    nivel = 255;
+                }
+                if self.brillo_usa {
+                    nivel = self.brillo[(nivel >> 1) as usize] as i32;
+                }
+                for k in 0..3 {
+                    col[k] += lc[k] * spe[k] * nivel as f32 / 8192.0;
+                }
             }
         }
         for k in 0..3 {
@@ -772,6 +814,11 @@ impl Gx {
             *z = f32::INFINITY;
         }
         let lista = std::mem::take(&mut self.lista);
+        self.hay_sombras = lista.iter().any(|p| (p.attr >> 4) & 3 == 3);
+        self.limpiar_plantilla();
+        if self.hay_sombras {
+            self.ib.iter_mut().for_each(|v| *v = 0);
+        }
         self.polys = lista.len();
         self.cache_pal.clear();
         self.cnt[6] += lista.len() as u64; self.cnt[7] += 1;
@@ -779,19 +826,26 @@ impl Gx {
         let prueba_alfa = disp3dcnt & 4 != 0;
         let ref_alfa = 0u32;
         let _ = (prueba_alfa, ref_alfa);
-        // primero los opacos, luego los translúcidos
+        // primero los opacos, luego los translúcidos (las sombras siempre en la segunda pasada, tras toda la geometría opaca)
+        let mut previa_era_mascara = false;
         for pasada in 0..2 {
             for p in &lista {
                 let alfa = (p.attr >> 16) & 31;
-                if alfa == 0 {
+                let sombra = (p.attr >> 4) & 3 == 3;
+                let mascara = sombra && (p.attr >> 24) & 63 == 0;
+                if alfa == 0 && !mascara {
                     continue; // modo alambre: no se dibuja
                 }
-                if (p.attr >> 4) & 3 == 3 {
-                    continue; // polígonos de sombra: requieren la plantilla (stencil), aún sin implementar
-                }
                 let translucido = alfa < 31;
-                if (pasada == 1) != translucido {
+                if (pasada == 1) != (translucido || sombra) {
                     continue;
+                }
+                if mascara && !previa_era_mascara {
+                    // una máscara nueva empieza con la plantilla limpia
+                    self.limpiar_plantilla();
+                }
+                if sombra {
+                    previa_era_mascara = mascara;
                 }
                 for i in 1..p.n - 1 {
                     self.triangulo(&p.v[0], &p.v[i], &p.v[i + 1], p, mem, texturas, translucido);
@@ -800,6 +854,19 @@ impl Gx {
         }
         self.lista.clear();
         let _ = &lista;
+    }
+
+    /// Pone a cero la plantilla de sombras, solo en las filas que se tocaron.
+    fn limpiar_plantilla(&mut self) {
+        if !self.st_sucia {
+            return;
+        }
+        let (a, b) = self.st_filas;
+        if a <= b {
+            self.st[a * ANCHO..(b + 1) * ANCHO].iter_mut().for_each(|v| *v = 0);
+        }
+        self.st_filas = (ALTO, 0);
+        self.st_sucia = false;
     }
 
     /// Prepara el muestreo rápido de la textura del polígono: datos contiguos y tabla de colores ya convertida.
@@ -858,6 +925,10 @@ impl Gx {
         let tfmt = (p.tex >> 26) & 7;
         let usa_tex = texturas && tfmt != 0;
         let decal_igual = p.attr & 0x4000 != 0;
+        let id_poli = ((p.attr >> 24) & 63) as u8;
+        let es_mascara = modo == 3 && id_poli == 0;
+        let es_sombra = modo == 3 && id_poli != 0;
+        let guarda_id = self.hay_sombras;
         let escribe_z = !translucido || p.attr & 0x800 != 0;
         let inv = 1.0 / area;
         let rapida = if usa_tex { self.preparar_tex(p, mem) } else { None };
@@ -964,6 +1035,8 @@ impl Gx {
             let fila = y as usize * ANCHO;
             let zb_f = &mut self.zb[fila..fila + ANCHO];
             let fb_f = &mut self.fb[fila..fila + ANCHO];
+            let st_f = &mut self.st[fila..fila + ANCHO];
+            let ib_f = &mut self.ib[fila..fila + ANCHO];
             for x in xi..=xf {
                 let px = x as f32 + 0.5;
                 let w0 = a0 + b0 * px;
@@ -976,8 +1049,29 @@ impl Gx {
                 let i = x as usize;
                 let zb = zb_f[i];
                 let pasa = if decal_igual { z <= zb + 0.0005 } else { z < zb };
+                if es_mascara {
+                    // máscara de sombra: no se dibuja; marca la plantilla donde queda detrás de la geometría
+                    if !pasa {
+                        st_f[x as usize] = 1;
+                        self.st_sucia = true;
+                        if (y as usize) < self.st_filas.0 {
+                            self.st_filas.0 = y as usize;
+                        }
+                        if (y as usize) > self.st_filas.1 {
+                            self.st_filas.1 = y as usize;
+                        }
+                    }
+                    continue;
+                }
                 if !pasa {
                     continue;
+                }
+                if es_sombra {
+                    // la sombra solo se pinta donde la máscara marcó y no sobre el propio objeto que la proyecta
+                    if st_f[x as usize] == 0 || ib_f[x as usize] == id_poli {
+                        continue;
+                    }
+                    st_f[x as usize] = 0;
                 }
                 let iw = c.iw + w0 * dw0 + w1 * dw1;
                 if iw <= 0.0 {
@@ -1076,6 +1170,9 @@ impl Gx {
                     0xFF00_0000 | bl << 16 | g << 8 | r
                 };
                 fb_f[i] = out;
+                if guarda_id {
+                    ib_f[i] = id_poli;
+                }
                 if escribe_z {
                     zb_f[i] = z;
                 }
