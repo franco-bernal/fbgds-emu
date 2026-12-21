@@ -13,6 +13,7 @@ pub const IRQ_IPC_SYNC: u32 = 16;
 pub const IRQ_IPC_ENVIO_VACIO: u32 = 17;
 pub const IRQ_IPC_RECIBO: u32 = 18;
 pub const IRQ_CART: u32 = 19;
+pub const IRQ_GEOMETRIA: u32 = 21;
 
 fn crudo16(io: &[u8], off: usize) -> u16 {
     io[off] as u16 | (io[off + 1] as u16) << 8
@@ -113,12 +114,33 @@ impl Sistema {
         if a >> 20 == 0x041 {
             return;
         }
+        if proc == 0 && a == 0x0400_0400 {
+            self.gx.escribir_fifo(v);
+            self.gx_revisar();
+            return;
+        }
+        if proc == 0 && (0x0400_0440..0x0400_0600).contains(&a) {
+            self.gx.escribir_directo(a, v);
+            self.gx_revisar();
+            return;
+        }
         if a & 0x1FFF == 0x214 {
             self.iff[proc] &= !v; // IF: escribir 1 apaga el bit
             return;
         }
         self.io_escribir16(proc, a, v as u16);
         self.io_escribir16(proc, a + 2, (v >> 16) as u16);
+    }
+
+    /// Si el motor 3D recibió SWAP_BUFFERS, dibuja la escena.
+    fn gx_revisar(&mut self) {
+        if self.gx.swap_pendiente {
+            self.gx.swap_pendiente = false;
+            let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal };
+            let d3 = u32::from_le_bytes([self.io9[0x60], self.io9[0x61], self.io9[0x62], self.io9[0x63]]);
+            let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
+            self.gx.renderizar(&mem, d3, cc);
+        }
     }
 
     pub fn io_escribir8(&mut self, proc: usize, a: u32, v: u8) {
@@ -226,6 +248,15 @@ impl Sistema {
             }
             0x138 if proc == 1 => {
                 self.rtc_escribir(v);
+                return;
+            }
+            0x602 if proc == 0 => {
+                self.io9[0x602] = v as u8;
+                self.io9[0x603] = (v >> 8) as u8;
+                // modo de la interrupción de la cola 3D (1 = menos de la mitad, 2 = vacía): siempre se cumple
+                if v >> 14 != 0 {
+                    self.pedir_irq(0, IRQ_GEOMETRIA);
+                }
                 return;
             }
             0x1A2 => {
@@ -480,6 +511,7 @@ impl Sistema {
         let tam = if ancho32 { 4 } else { 2 };
         let mut o = d.origen_int;
         let mut dest = d.destino_int;
+        let dest0 = d.destino_int;
         for _ in 0..d.cuenta_int {
             if proc == 0 {
                 let mut b = Bus9(self);
@@ -502,6 +534,10 @@ impl Sistema {
             }
             o = (o as i32).wrapping_add(paso_origen * tam) as u32;
             dest = (dest as i32).wrapping_add(paso_destino * tam) as u32;
+        }
+        // al terminar una transferencia a la cola 3D, la cola queda vacía: se avisa si el juego pidió la interrupción
+        if proc == 0 && (0x0400_0400..0x0400_0600).contains(&dest0) && self.io9[0x603] & 0xC0 != 0 {
+            self.pedir_irq(0, IRQ_GEOMETRIA);
         }
         let timing = if proc == 0 { (d.control >> 11) & 7 } else { (d.control >> 12) & 3 };
         let dm = &mut self.dma[proc][n];

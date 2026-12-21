@@ -152,8 +152,10 @@ impl Sistema {
             if dispcnt & (0x100 << bg) == 0 {
                 continue;
             }
-            if bg == 0 && dispcnt & 8 != 0 {
-                continue; // fondo 0 en 3D: aún no
+            if bg == 0 && dispcnt & 8 != 0 && motor == 0 {
+                let f = &self.gx.fb[y * ANCHO..(y + 1) * ANCHO];
+                fondos[0].copy_from_slice(f);
+                continue;
             }
             let afin = match (modo_bg, bg) {
                 (0, _) => false,

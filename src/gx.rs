@@ -1,0 +1,917 @@
+//! Motor 3D de la DS: intérprete de comandos de geometría, matrices, iluminación, recorte y
+//! rasterizador por software (z-buffer, texturas, transparencia simple).
+//!
+//! Se ejecuta de forma instantánea (la cola de comandos siempre queda vacía) y dibuja la escena
+//! al recibir SWAP_BUFFERS. El resultado queda en `fb` (256×192, 0xAABBGGRR, 0 = transparente).
+
+pub const ANCHO: usize = 256;
+pub const ALTO: usize = 192;
+
+type Mat = [f32; 16]; // columna mayor: m[col * 4 + fila]
+
+fn identidad() -> Mat {
+    let mut m = [0.0; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m
+}
+
+/// a × b (semántica de OpenGL, vectores columna)
+fn mult(a: &Mat, b: &Mat) -> Mat {
+    let mut r = [0.0; 16];
+    for c in 0..4 {
+        for f in 0..4 {
+            let mut s = 0.0;
+            for k in 0..4 {
+                s += a[k * 4 + f] * b[c * 4 + k];
+            }
+            r[c * 4 + f] = s;
+        }
+    }
+    r
+}
+
+fn fx(v: u32) -> f32 {
+    (v as i32) as f32 / 4096.0
+}
+
+fn bgr_a_rgb(c: u32) -> [f32; 3] {
+    [(c & 31) as f32, ((c >> 5) & 31) as f32, ((c >> 10) & 31) as f32]
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cv {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    s: f32,
+    t: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sv {
+    x: f32,
+    y: f32,
+    z: f32,
+    iw: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    s: f32,
+    t: f32,
+}
+
+#[derive(Clone)]
+struct Poligono {
+    n: usize,
+    v: [Sv; 10],
+    attr: u32,
+    tex: u32,
+    pal: u32,
+}
+
+/// Acceso a la memoria de vídeo para las texturas.
+pub struct MemTex<'a> {
+    pub vram: &'a [u8],
+    pub slot: [u32; 4],   // desplazamiento en `vram` de cada ranura de 128 KB (u32::MAX = sin asignar)
+    pub paleta: [u32; 8], // idem para las páginas de 16 KB de la paleta de texturas
+}
+
+impl<'a> MemTex<'a> {
+    fn byte(&self, a: u32) -> u8 {
+        let s = self.slot[((a >> 17) & 3) as usize];
+        if s == u32::MAX {
+            return 0;
+        }
+        self.vram.get(s as usize + (a & 0x1FFFF) as usize).copied().unwrap_or(0)
+    }
+    fn media(&self, a: u32) -> u16 {
+        self.byte(a) as u16 | (self.byte(a + 1) as u16) << 8
+    }
+    fn pal(&self, a: u32) -> u16 {
+        let p = self.paleta[((a >> 14) & 7) as usize];
+        if p == u32::MAX {
+            return 0;
+        }
+        let i = p as usize + (a & 0x3FFF) as usize;
+        self.vram.get(i).copied().unwrap_or(0) as u16 | (self.vram.get(i + 1).copied().unwrap_or(0) as u16) << 8
+    }
+}
+
+pub struct Gx {
+    // lectura de la cola
+    cmds: [u8; 4],
+    ncmd: usize,
+    icmd: usize,
+    params: Vec<u32>,
+    dir_params: Vec<u32>,
+    dir_cmd: u8,
+    // matrices
+    modo: u32,
+    proy: Mat,
+    pos: Mat,
+    vec: Mat,
+    tex: Mat,
+    pila_proy: Mat,
+    pila_pos: Vec<(Mat, Mat)>,
+    pila_tex: Mat,
+    sp: usize,
+    // atributos
+    color: [f32; 3],
+    s: f32,
+    t: f32,
+    attr_pend: u32,
+    attr: u32,
+    tex_param: u32,
+    pal_base: u32,
+    viewport: [f32; 4],
+    dif: u32,
+    amb: u32,
+    spe: u32,
+    emi: u32,
+    luz_dir: [[f32; 3]; 4],
+    luz_col: [u32; 4],
+    // vértices
+    tipo: u32,
+    en_begin: bool,
+    vx: [i32; 3], // posición actual 4.12
+    cola: Vec<Cv>,
+    n_verts: usize,
+    // escena
+    lista: Vec<Poligono>,
+    pub swap_pendiente: bool,
+    pub swap_param: u32,
+    pub fb: Vec<u32>,
+    zb: Vec<f32>,
+    pub invertir_cara: bool,
+    pub polys: usize,
+    pub cuentas: [u32; 256],
+    pub swaps: u32,
+    pub polys_total: u32,
+    pub polys_cull: u32,
+    pub polys_clip: u32,
+}
+
+const PARAMS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[0x10] = 1;
+    t[0x12] = 1;
+    t[0x13] = 1;
+    t[0x14] = 1;
+    t[0x16] = 16;
+    t[0x17] = 12;
+    t[0x18] = 16;
+    t[0x19] = 12;
+    t[0x1A] = 9;
+    t[0x1B] = 3;
+    t[0x1C] = 3;
+    t[0x20] = 1;
+    t[0x21] = 1;
+    t[0x22] = 1;
+    t[0x23] = 2;
+    t[0x24] = 1;
+    t[0x25] = 1;
+    t[0x26] = 1;
+    t[0x27] = 1;
+    t[0x28] = 1;
+    t[0x29] = 1;
+    t[0x2A] = 1;
+    t[0x2B] = 1;
+    t[0x30] = 1;
+    t[0x31] = 1;
+    t[0x32] = 1;
+    t[0x33] = 1;
+    t[0x34] = 32;
+    t[0x40] = 1;
+    t[0x50] = 1;
+    t[0x60] = 1;
+    t[0x70] = 3;
+    t[0x71] = 2;
+    t[0x72] = 1;
+    t
+};
+
+fn es_comando(c: u8) -> bool {
+    matches!(c, 0x00 | 0x10..=0x1C | 0x20..=0x2B | 0x30..=0x34 | 0x40 | 0x41 | 0x50 | 0x60 | 0x70..=0x72)
+}
+
+impl Gx {
+    pub fn nuevo() -> Gx {
+        Gx {
+            cmds: [0; 4],
+            ncmd: 0,
+            icmd: 0,
+            params: Vec::new(),
+            dir_params: Vec::new(),
+            dir_cmd: 0,
+            modo: 0,
+            proy: identidad(),
+            pos: identidad(),
+            vec: identidad(),
+            tex: identidad(),
+            pila_proy: identidad(),
+            pila_pos: vec![(identidad(), identidad()); 32],
+            pila_tex: identidad(),
+            sp: 0,
+            color: [31.0; 3],
+            s: 0.0,
+            t: 0.0,
+            attr_pend: 0,
+            attr: 0,
+            tex_param: 0,
+            pal_base: 0,
+            viewport: [0.0, 0.0, 255.0, 191.0],
+            dif: 0,
+            amb: 0,
+            spe: 0,
+            emi: 0,
+            luz_dir: [[0.0; 3]; 4],
+            luz_col: [0; 4],
+            tipo: 0,
+            en_begin: false,
+            vx: [0; 3],
+            cola: Vec::new(),
+            n_verts: 0,
+            lista: Vec::new(),
+            swap_pendiente: false,
+            swap_param: 0,
+            fb: vec![0; ANCHO * ALTO],
+            zb: vec![f32::INFINITY; ANCHO * ALTO],
+            invertir_cara: false,
+            polys: 0,
+            cuentas: [0; 256],
+            swaps: 0,
+            polys_total: 0,
+            polys_cull: 0,
+            polys_clip: 0,
+        }
+    }
+
+    // ------------------------------------------------------------------ cola de comandos
+    /// Escritura en GXFIFO (0x04000400).
+    pub fn escribir_fifo(&mut self, w: u32) {
+        if self.ncmd == 0 {
+            self.cmds = w.to_le_bytes();
+            self.ncmd = 4;
+            self.icmd = 0;
+            self.params.clear();
+            self.avanzar();
+            return;
+        }
+        self.params.push(w);
+        let c = self.cmds[self.icmd];
+        if self.params.len() >= PARAMS[c as usize] as usize {
+            let p = std::mem::take(&mut self.params);
+            self.ejecutar(c, &p);
+            self.icmd += 1;
+            self.avanzar();
+        }
+    }
+
+    /// Ejecuta los comandos sin parámetros y se detiene en el siguiente que los necesite.
+    fn avanzar(&mut self) {
+        while self.icmd < self.ncmd {
+            let c = self.cmds[self.icmd];
+            let n = PARAMS[c as usize];
+            if n > 0 {
+                return;
+            }
+            if es_comando(c) && c != 0 {
+                self.ejecutar(c, &[]);
+            }
+            self.icmd += 1;
+        }
+        self.ncmd = 0;
+    }
+
+    /// Escritura en un puerto de comando directo (0x04000440 – 0x040005FF).
+    pub fn escribir_directo(&mut self, a: u32, v: u32) {
+        let c = ((a - 0x0400_0400) >> 2) as u8;
+        if !es_comando(c) {
+            return;
+        }
+        if self.dir_cmd != c {
+            self.dir_params.clear();
+            self.dir_cmd = c;
+        }
+        self.dir_params.push(v);
+        if self.dir_params.len() >= PARAMS[c as usize] as usize {
+            let p = std::mem::take(&mut self.dir_params);
+            self.ejecutar(c, &p);
+        }
+    }
+
+    fn matriz_actual(&mut self) -> &mut Mat {
+        match self.modo {
+            0 => &mut self.proy,
+            1 => &mut self.pos,
+            2 => &mut self.pos,
+            _ => &mut self.tex,
+        }
+    }
+
+    fn aplicar(&mut self, f: impl Fn(&Mat) -> Mat) {
+        let nueva = f(self.matriz_actual());
+        *self.matriz_actual() = nueva;
+        if self.modo == 2 {
+            self.vec = f(&self.vec);
+        }
+    }
+
+    fn cargar(&mut self, m: Mat) {
+        *self.matriz_actual() = m;
+        if self.modo == 2 {
+            self.vec = m;
+        }
+    }
+
+    fn multiplicar(&mut self, m: Mat) {
+        self.aplicar(|a| mult(a, &m));
+    }
+
+    fn ejecutar(&mut self, c: u8, p: &[u32]) {
+        self.cuentas[c as usize] += 1;
+        match c {
+            0x10 => self.modo = p[0] & 3,
+            0x11 => match self.modo {
+                0 => self.pila_proy = self.proy,
+                3 => self.pila_tex = self.tex,
+                _ => {
+                    self.pila_pos_push();
+                }
+            },
+            0x12 => {
+                let n = ((p[0] & 0x3F) as i32) << 26 >> 26;
+                match self.modo {
+                    0 => self.proy = self.pila_proy,
+                    3 => self.tex = self.pila_tex,
+                    _ => self.pila_pos_pop(n),
+                }
+            }
+            0x13 => {
+                let i = (p[0] & 0x1F) as usize;
+                match self.modo {
+                    0 => self.pila_proy = self.proy,
+                    3 => self.pila_tex = self.tex,
+                    _ => self.pila_pos[i.min(31)] = (self.pos, self.vec),
+                }
+            }
+            0x14 => {
+                let i = (p[0] & 0x1F) as usize;
+                match self.modo {
+                    0 => self.proy = self.pila_proy,
+                    3 => self.tex = self.pila_tex,
+                    _ => {
+                        let (a, b) = self.pila_pos[i.min(31)];
+                        self.pos = a;
+                        self.vec = b;
+                    }
+                }
+            }
+            0x15 => self.cargar(identidad()),
+            0x16 => {
+                let mut m = [0.0; 16];
+                for i in 0..16 {
+                    m[i] = fx(p[i]);
+                }
+                self.cargar(m);
+            }
+            0x17 => {
+                let m = m43(p);
+                self.cargar(m);
+            }
+            0x18 => {
+                let mut m = [0.0; 16];
+                for i in 0..16 {
+                    m[i] = fx(p[i]);
+                }
+                self.multiplicar(m);
+            }
+            0x19 => {
+                let m = m43(p);
+                self.multiplicar(m);
+            }
+            0x1A => {
+                let mut m = identidad();
+                for c in 0..3 {
+                    for f in 0..3 {
+                        m[c * 4 + f] = fx(p[c * 3 + f]);
+                    }
+                }
+                self.multiplicar(m);
+            }
+            0x1B => {
+                let mut m = identidad();
+                m[0] = fx(p[0]);
+                m[5] = fx(p[1]);
+                m[10] = fx(p[2]);
+                // en el modo 2 la escala no se aplica a la matriz de vectores
+                let nueva = mult(self.matriz_actual(), &m);
+                *self.matriz_actual() = nueva;
+            }
+            0x1C => {
+                let mut m = identidad();
+                m[12] = fx(p[0]);
+                m[13] = fx(p[1]);
+                m[14] = fx(p[2]);
+                self.multiplicar(m);
+            }
+            0x20 => {
+                self.color = bgr_a_rgb(p[0]);
+            }
+            0x21 => self.normal(p[0]),
+            0x22 => {
+                let s = (p[0] & 0xFFFF) as i16 as f32 / 16.0;
+                let t = (p[0] >> 16) as i16 as f32 / 16.0;
+                if (self.tex_param >> 30) == 1 {
+                    // transformación por la matriz de texturas
+                    let m = &self.tex;
+                    self.s = s * m[0] + t * m[4] + m[12] * 16.0;
+                    self.t = s * m[1] + t * m[5] + m[13] * 16.0;
+                } else {
+                    self.s = s;
+                    self.t = t;
+                }
+            }
+            0x23 => {
+                self.vx[0] = (p[0] & 0xFFFF) as i16 as i32;
+                self.vx[1] = (p[0] >> 16) as i16 as i32;
+                self.vx[2] = (p[1] & 0xFFFF) as i16 as i32;
+                self.vertice();
+            }
+            0x24 => {
+                self.vx[0] = (((p[0] & 0x3FF) << 6) as u16 as i16) as i32;
+                self.vx[1] = ((((p[0] >> 10) & 0x3FF) << 6) as u16 as i16) as i32;
+                self.vx[2] = ((((p[0] >> 20) & 0x3FF) << 6) as u16 as i16) as i32;
+                self.vertice();
+            }
+            0x25 => {
+                self.vx[0] = (p[0] & 0xFFFF) as i16 as i32;
+                self.vx[1] = (p[0] >> 16) as i16 as i32;
+                self.vertice();
+            }
+            0x26 => {
+                self.vx[0] = (p[0] & 0xFFFF) as i16 as i32;
+                self.vx[2] = (p[0] >> 16) as i16 as i32;
+                self.vertice();
+            }
+            0x27 => {
+                self.vx[1] = (p[0] & 0xFFFF) as i16 as i32;
+                self.vx[2] = (p[0] >> 16) as i16 as i32;
+                self.vertice();
+            }
+            0x28 => {
+                let d = |v: u32| (((v & 0x3FF) << 6) as u16 as i16 >> 6) as i32;
+                self.vx[0] += d(p[0]);
+                self.vx[1] += d(p[0] >> 10);
+                self.vx[2] += d(p[0] >> 20);
+                self.vertice();
+            }
+            0x29 => self.attr_pend = p[0],
+            0x2A => self.tex_param = p[0],
+            0x2B => self.pal_base = p[0] & 0x1FFF,
+            0x30 => {
+                self.dif = p[0] & 0x7FFF;
+                self.amb = (p[0] >> 16) & 0x7FFF;
+                if p[0] & 0x8000 != 0 {
+                    self.color = bgr_a_rgb(self.dif);
+                }
+            }
+            0x31 => {
+                self.spe = p[0] & 0x7FFF;
+                self.emi = (p[0] >> 16) & 0x7FFF;
+            }
+            0x32 => {
+                let i = (p[0] >> 30) as usize;
+                let c = |v: u32| (((v & 0x3FF) << 6) as u16 as i16 >> 6) as f32 / 512.0;
+                let d = [c(p[0]), c(p[0] >> 10), c(p[0] >> 20)];
+                let m = &self.vec;
+                self.luz_dir[i] = [
+                    d[0] * m[0] + d[1] * m[4] + d[2] * m[8],
+                    d[0] * m[1] + d[1] * m[5] + d[2] * m[9],
+                    d[0] * m[2] + d[1] * m[6] + d[2] * m[10],
+                ];
+            }
+            0x33 => {
+                let i = (p[0] >> 30) as usize;
+                self.luz_col[i] = p[0] & 0x7FFF;
+            }
+            0x40 => {
+                self.tipo = p[0] & 3;
+                self.attr = self.attr_pend;
+                self.en_begin = true;
+                self.cola.clear();
+                self.n_verts = 0;
+            }
+            0x41 => self.en_begin = false,
+            0x50 => {
+                self.swaps += 1;
+                self.swap_pendiente = true;
+                self.swap_param = p[0];
+            }
+            0x60 => {
+                let x1 = (p[0] & 0xFF) as f32;
+                let y1 = ((p[0] >> 8) & 0xFF) as f32;
+                let x2 = ((p[0] >> 16) & 0xFF) as f32;
+                let y2 = ((p[0] >> 24) & 0xFF) as f32;
+                self.viewport = [x1, y1, x2, y2];
+            }
+            _ => {}
+        }
+    }
+
+    fn pila_pos_push(&mut self) {
+        if self.sp < 31 {
+            self.pila_pos[self.sp] = (self.pos, self.vec);
+        }
+        self.sp = (self.sp + 1).min(32);
+    }
+    fn pila_pos_pop(&mut self, n: i32) {
+        self.sp = (self.sp as i32 - n).clamp(0, 32) as usize;
+        let (a, b) = self.pila_pos[self.sp.min(31)];
+        self.pos = a;
+        self.vec = b;
+    }
+
+    fn normal(&mut self, p: u32) {
+        if self.attr_pend & 0xF == 0 {
+            return;
+        }
+        let c = |v: u32| (((v & 0x3FF) << 6) as u16 as i16 >> 6) as f32 / 512.0;
+        let n = [c(p), c(p >> 10), c(p >> 20)];
+        let m = &self.vec;
+        let nn = [
+            n[0] * m[0] + n[1] * m[4] + n[2] * m[8],
+            n[0] * m[1] + n[1] * m[5] + n[2] * m[9],
+            n[0] * m[2] + n[1] * m[6] + n[2] * m[10],
+        ];
+        let emi = bgr_a_rgb(self.emi);
+        let dif = bgr_a_rgb(self.dif);
+        let amb = bgr_a_rgb(self.amb);
+        let mut col = emi;
+        for l in 0..4 {
+            if self.attr_pend & (1 << l) == 0 {
+                continue;
+            }
+            let lc = bgr_a_rgb(self.luz_col[l]);
+            let d = self.luz_dir[l];
+            let i = (-(d[0] * nn[0] + d[1] * nn[1] + d[2] * nn[2])).max(0.0);
+            for k in 0..3 {
+                col[k] += lc[k] * dif[k] / 31.0 * i + lc[k] * amb[k] / 31.0;
+            }
+        }
+        for k in 0..3 {
+            self.color[k] = col[k].min(31.0);
+        }
+    }
+
+    // ------------------------------------------------------------------ vértices y polígonos
+    fn vertice(&mut self) {
+        if !self.en_begin {
+            return;
+        }
+        let v = [self.vx[0] as f32 / 4096.0, self.vx[1] as f32 / 4096.0, self.vx[2] as f32 / 4096.0];
+        let mv = mult(&self.proy, &self.pos);
+        let cv = Cv {
+            x: mv[0] * v[0] + mv[4] * v[1] + mv[8] * v[2] + mv[12],
+            y: mv[1] * v[0] + mv[5] * v[1] + mv[9] * v[2] + mv[13],
+            z: mv[2] * v[0] + mv[6] * v[1] + mv[10] * v[2] + mv[14],
+            w: mv[3] * v[0] + mv[7] * v[1] + mv[11] * v[2] + mv[15],
+            r: self.color[0],
+            g: self.color[1],
+            b: self.color[2],
+            s: self.s,
+            t: self.t,
+        };
+        self.cola.push(cv);
+        self.n_verts += 1;
+        let n = self.cola.len();
+        match self.tipo {
+            0 if n == 3 => {
+                let p = [self.cola[0], self.cola[1], self.cola[2]];
+                self.cola.clear();
+                self.poligono(&p);
+            }
+            1 if n == 4 => {
+                let p = [self.cola[0], self.cola[1], self.cola[2], self.cola[3]];
+                self.cola.clear();
+                self.poligono(&p);
+            }
+            2 if n >= 3 => {
+                let i = self.n_verts;
+                let (a, b, c) = (self.cola[n - 3], self.cola[n - 2], self.cola[n - 1]);
+                let p = if i % 2 == 1 { [a, b, c] } else { [b, a, c] };
+                if n > 3 {
+                    self.cola.remove(0);
+                }
+                self.poligono(&p);
+            }
+            3 if n >= 4 && n % 2 == 0 => {
+                let p = [self.cola[n - 4], self.cola[n - 3], self.cola[n - 1], self.cola[n - 2]];
+                self.cola.drain(0..2);
+                self.poligono(&p);
+            }
+            _ => {}
+        }
+    }
+
+    fn poligono(&mut self, vs: &[Cv]) {
+        if self.lista.len() >= 4096 {
+            return;
+        }
+        let mut a: Vec<Cv> = vs.to_vec();
+        a = recortar(&a, |v| v.z + v.w); // plano cercano: z >= -w
+        a = recortar(&a, |v| v.w - v.z); // plano lejano: z <= w
+        if a.len() < 3 {
+            self.polys_clip += 1;
+            return;
+        }
+        let [x1, y1, x2, y2] = self.viewport;
+        let mut v = [Sv::default(); 10];
+        for (i, c) in a.iter().enumerate().take(10) {
+            let iw = 1.0 / c.w;
+            let nx = c.x * iw;
+            let ny = c.y * iw;
+            v[i] = Sv {
+                x: x1 + (nx + 1.0) * 0.5 * (x2 - x1 + 1.0),
+                y: 191.0 - (y1 + (ny + 1.0) * 0.5 * (y2 - y1 + 1.0)),
+                z: c.z * iw,
+                iw,
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                s: c.s,
+                t: c.t,
+            };
+        }
+        let n = a.len().min(10);
+        // orientación (pantalla con y hacia abajo → se invierte el signo)
+        let cruz = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
+        let frontal = (cruz < 0.0) != self.invertir_cara;
+        let dibuja = if frontal { self.attr & 0x80 != 0 } else { self.attr & 0x40 != 0 };
+        self.polys_total += 1;
+        if !dibuja || cruz == 0.0 {
+            self.polys_cull += 1;
+            return;
+        }
+        self.lista.push(Poligono { n, v, attr: self.attr, tex: self.tex_param, pal: self.pal_base });
+    }
+
+    // ------------------------------------------------------------------ dibujo
+    pub fn renderizar(&mut self, mem: &MemTex, disp3dcnt: u32, clear_color: u32) {
+        let alfa_clear = (clear_color >> 16) & 31;
+        let fondo = if alfa_clear > 0 {
+            let r = (clear_color & 31) as u32;
+            let g = ((clear_color >> 5) & 31) as u32;
+            let b = ((clear_color >> 10) & 31) as u32;
+            0xFF00_0000 | (b << 3 | b >> 2) << 16 | (g << 3 | g >> 2) << 8 | (r << 3 | r >> 2)
+        } else {
+            0
+        };
+        for p in self.fb.iter_mut() {
+            *p = fondo;
+        }
+        for z in self.zb.iter_mut() {
+            *z = f32::INFINITY;
+        }
+        let lista = std::mem::take(&mut self.lista);
+        self.polys = lista.len();
+        let texturas = disp3dcnt & 1 != 0;
+        let prueba_alfa = disp3dcnt & 4 != 0;
+        let ref_alfa = 0u32;
+        let _ = (prueba_alfa, ref_alfa);
+        // primero los opacos, luego los translúcidos
+        for pasada in 0..2 {
+            for p in &lista {
+                let alfa = (p.attr >> 16) & 31;
+                if alfa == 0 {
+                    continue; // modo alambre: no se dibuja
+                }
+                let translucido = alfa < 31;
+                if (pasada == 1) != translucido {
+                    continue;
+                }
+                for i in 1..p.n - 1 {
+                    self.triangulo(&p.v[0], &p.v[i], &p.v[i + 1], p, mem, texturas, translucido);
+                }
+            }
+        }
+        self.lista.clear();
+        let _ = &lista;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn triangulo(&mut self, a: &Sv, b: &Sv, c: &Sv, p: &Poligono, mem: &MemTex, texturas: bool, translucido: bool) {
+        let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+        if area.abs() < 1e-6 {
+            return;
+        }
+        let xmin = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
+        let xmax = a.x.max(b.x).max(c.x).ceil().min(255.0) as i32;
+        let ymin = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
+        let ymax = a.y.max(b.y).max(c.y).ceil().min(191.0) as i32;
+        let alfa_poly = ((p.attr >> 16) & 31) as f32 / 31.0;
+        let modo = (p.attr >> 4) & 3;
+        let tfmt = (p.tex >> 26) & 7;
+        let usa_tex = texturas && tfmt != 0;
+        let decal_igual = p.attr & 0x4000 != 0;
+        let escribe_z = !translucido || p.attr & 0x800 != 0;
+        let inv = 1.0 / area;
+        for y in ymin..=ymax {
+            let py = y as f32 + 0.5;
+            for x in xmin..=xmax {
+                let px = x as f32 + 0.5;
+                let w0 = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) * inv;
+                let w1 = ((c.x - px) * (a.y - py) - (a.x - px) * (c.y - py)) * inv;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+                let z = w0 * a.z + w1 * b.z + w2 * c.z;
+                let i = y as usize * ANCHO + x as usize;
+                let zb = self.zb[i];
+                let pasa = if decal_igual { z <= zb + 0.0005 } else { z < zb };
+                if !pasa {
+                    continue;
+                }
+                // interpolación con corrección de perspectiva
+                let iw = w0 * a.iw + w1 * b.iw + w2 * c.iw;
+                if iw <= 0.0 {
+                    continue;
+                }
+                let k = 1.0 / iw;
+                let f0 = w0 * a.iw * k;
+                let f1 = w1 * b.iw * k;
+                let f2 = w2 * c.iw * k;
+                let mut r = (f0 * a.r + f1 * b.r + f2 * c.r) * 255.0 / 31.0;
+                let mut g = (f0 * a.g + f1 * b.g + f2 * c.g) * 255.0 / 31.0;
+                let mut bl = (f0 * a.b + f1 * b.b + f2 * c.b) * 255.0 / 31.0;
+                let mut alfa = alfa_poly;
+                if usa_tex {
+                    let s = f0 * a.s + f1 * b.s + f2 * c.s;
+                    let t = f0 * a.t + f1 * b.t + f2 * c.t;
+                    let (tr, tg, tb, ta) = muestrear(mem, p, s, t);
+                    if ta == 0 {
+                        continue;
+                    }
+                    let taf = ta as f32 / 31.0;
+                    match modo {
+                        1 => {
+                            r = tr as f32 * taf + r * (1.0 - taf);
+                            g = tg as f32 * taf + g * (1.0 - taf);
+                            bl = tb as f32 * taf + bl * (1.0 - taf);
+                        }
+                        _ => {
+                            r = tr as f32 * r / 255.0;
+                            g = tg as f32 * g / 255.0;
+                            bl = tb as f32 * bl / 255.0;
+                            alfa *= taf;
+                        }
+                    }
+                }
+                let (r, g, bl) = (r.clamp(0.0, 255.0) as u32, g.clamp(0.0, 255.0) as u32, bl.clamp(0.0, 255.0) as u32);
+                let dst = self.fb[i];
+                let out = if alfa < 0.99 && dst != 0 {
+                    let mez = |s: u32, d: u32| (s as f32 * alfa + d as f32 * (1.0 - alfa)) as u32;
+                    0xFF00_0000 | mez(bl, (dst >> 16) & 255) << 16 | mez(g, (dst >> 8) & 255) << 8 | mez(r, dst & 255)
+                } else {
+                    0xFF00_0000 | bl << 16 | g << 8 | r
+                };
+                self.fb[i] = out;
+                if escribe_z {
+                    self.zb[i] = z;
+                }
+            }
+        }
+    }
+}
+
+fn m43(p: &[u32]) -> Mat {
+    let mut m = identidad();
+    for c in 0..4 {
+        for f in 0..3 {
+            m[c * 4 + f] = fx(p[c * 3 + f]);
+        }
+    }
+    m
+}
+
+/// Recorta el polígono contra el semiespacio `d(v) >= 0`.
+fn recortar(poli: &[Cv], d: impl Fn(&Cv) -> f32) -> Vec<Cv> {
+    let mut sal = Vec::with_capacity(poli.len() + 2);
+    for i in 0..poli.len() {
+        let a = poli[i];
+        let b = poli[(i + 1) % poli.len()];
+        let (da, db) = (d(&a), d(&b));
+        if da >= 0.0 {
+            sal.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            let l = |x: f32, y: f32| x + (y - x) * t;
+            sal.push(Cv { x: l(a.x, b.x), y: l(a.y, b.y), z: l(a.z, b.z), w: l(a.w, b.w), r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), s: l(a.s, b.s), t: l(a.t, b.t) });
+        }
+    }
+    sal
+}
+
+fn c555(c: u16) -> (u32, u32, u32) {
+    let r = (c & 31) as u32;
+    let g = ((c >> 5) & 31) as u32;
+    let b = ((c >> 10) & 31) as u32;
+    (r << 3 | r >> 2, g << 3 | g >> 2, b << 3 | b >> 2)
+}
+
+/// Devuelve (R, G, B, alfa 0..31) del texel en (s, t) (en texeles).
+fn muestrear(mem: &MemTex, p: &Poligono, s: f32, t: f32) -> (u32, u32, u32, u32) {
+    let ancho = 8i32 << ((p.tex >> 20) & 7);
+    let alto = 8i32 << ((p.tex >> 23) & 7);
+    let u = ajustar(s.floor() as i32, ancho, p.tex & 0x10000 != 0, p.tex & 0x40000 != 0);
+    let v = ajustar(t.floor() as i32, alto, p.tex & 0x20000 != 0, p.tex & 0x80000 != 0);
+    let base = (p.tex & 0xFFFF) * 8;
+    let fmt = (p.tex >> 26) & 7;
+    let color0 = p.tex & 0x2000_0000 != 0;
+    let n = (v * ancho + u) as u32;
+    match fmt {
+        1 => {
+            let b = mem.byte(base + n);
+            let c = mem.pal(p.pal * 16 + (b & 31) as u32 * 2);
+            let a = (b >> 5) as u32;
+            let (r, g, bl) = c555(c);
+            (r, g, bl, (a * 4 + a / 2).min(31))
+        }
+        2 => {
+            let b = mem.byte(base + n / 4);
+            let i = ((b >> ((n & 3) * 2)) & 3) as u32;
+            let (r, g, bl) = c555(mem.pal(p.pal * 8 + i * 2));
+            (r, g, bl, if color0 && i == 0 { 0 } else { 31 })
+        }
+        3 => {
+            let b = mem.byte(base + n / 2);
+            let i = ((b >> ((n & 1) * 4)) & 15) as u32;
+            let (r, g, bl) = c555(mem.pal(p.pal * 16 + i * 2));
+            (r, g, bl, if color0 && i == 0 { 0 } else { 31 })
+        }
+        4 => {
+            let i = mem.byte(base + n) as u32;
+            let (r, g, bl) = c555(mem.pal(p.pal * 16 + i * 2));
+            (r, g, bl, if color0 && i == 0 { 0 } else { 31 })
+        }
+        5 => {
+            let bloques_fila = (ancho / 4) as u32;
+            let bloque = (v as u32 / 4) * bloques_fila + (u as u32 / 4);
+            let dir = base + bloque * 4;
+            let fila = mem.byte(dir + (v as u32 & 3));
+            let c = ((fila >> ((u as u32 & 3) * 2)) & 3) as u32;
+            let dentro = dir & 0x1FFFF;
+            let info_dir = (((dir >> 17) & 3) | 1) << 17 | (dentro >> 1);
+            let info = mem.media(info_dir);
+            let modo = info >> 14;
+            let pb = p.pal * 16 + (info & 0x3FFF) as u32 * 4;
+            let col = |i: u32| c555(mem.pal(pb + i * 2));
+            let mezcla = |a: (u32, u32, u32), b: (u32, u32, u32), pa: u32, pb_: u32| ((a.0 * pa + b.0 * pb_) / 8, (a.1 * pa + b.1 * pb_) / 8, (a.2 * pa + b.2 * pb_) / 8);
+            let (rgb, alfa) = match (modo, c) {
+                (0, 0..=2) => (col(c), 31),
+                (0, _) => ((0, 0, 0), 0),
+                (1, 0) | (1, 1) => (col(c), 31),
+                (1, 2) => (mezcla(col(0), col(1), 4, 4), 31),
+                (1, _) => ((0, 0, 0), 0),
+                (2, _) => (col(c), 31),
+                (_, 0) | (_, 1) => (col(c), 31),
+                (_, 2) => (mezcla(col(0), col(1), 5, 3), 31),
+                _ => (mezcla(col(0), col(1), 3, 5), 31),
+            };
+            (rgb.0, rgb.1, rgb.2, alfa)
+        }
+        6 => {
+            let b = mem.byte(base + n);
+            let (r, g, bl) = c555(mem.pal(p.pal * 16 + (b & 7) as u32 * 2));
+            (r, g, bl, (b >> 3) as u32)
+        }
+        7 => {
+            let c = mem.media(base + n * 2);
+            let (r, g, bl) = c555(c);
+            (r, g, bl, if c & 0x8000 != 0 { 31 } else { 0 })
+        }
+        _ => (0, 0, 0, 0),
+    }
+}
+
+fn ajustar(u: i32, tam: i32, repetir: bool, espejo: bool) -> i32 {
+    if repetir {
+        if espejo {
+            let m = u.rem_euclid(tam * 2);
+            if m >= tam { tam * 2 - 1 - m } else { m }
+        } else {
+            u.rem_euclid(tam)
+        }
+    } else {
+        u.clamp(0, tam - 1)
+    }
+}

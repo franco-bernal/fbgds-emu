@@ -48,6 +48,7 @@ impl Nds {
                 if self.hist_r5.last().map_or(true, |x| x.1[5] != self.c9.r[5]) {
                     self.hist_r5.push((pc, self.c9.r));
                 }
+                self.sis.pc_dbg = pc;
                 self.anillo9.push_back((pc, self.c9.r, op));
                 if self.anillo9.len() > 600 {
                     self.anillo9.pop_front();
@@ -117,6 +118,9 @@ impl Nds {
         if v == 0 {
             self.sis.vblank_flag = false;
             self.sis.video_inicio_cuadro();
+            if self.sis.io9[0x603] & 0xC0 != 0 {
+                self.sis.pedir_irq(0, crate::io::IRQ_GEOMETRIA);
+            }
         }
         if v == ALTO as u32 {
             self.sis.vblank_flag = true;

@@ -7,6 +7,7 @@ mod bios;
 mod boot;
 mod cart;
 mod cpu;
+mod gx;
 mod io;
 mod rtc;
 pub mod sistema;

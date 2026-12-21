@@ -69,6 +69,10 @@ pub struct Sistema {
     /// Paletas extendidas: por motor, 4 ranuras de 8 KB para fondos y 1 bloque de 8 KB para objetos (desplazamiento en `vram`).
     pub ext_bg: [[u32; 4]; 2],
     pub ext_obj: [u32; 2],
+    pub gx: crate::gx::Gx,
+    pub pc_dbg: u32,
+    pub tex_slot: [u32; 4],
+    pub tex_pal: [u32; 8],
     pub pag_arm7: [u32; 16],
     // interrupciones
     pub ime: [u32; 2],
@@ -158,6 +162,10 @@ impl Sistema {
             pag_obj_b: [u32::MAX; 8],
             ext_bg: [[u32::MAX; 4]; 2],
             ext_obj: [u32::MAX; 2],
+            gx: crate::gx::Gx::nuevo(),
+            pc_dbg: 0,
+            tex_slot: [u32::MAX; 4],
+            tex_pal: [u32::MAX; 8],
             pag_arm7: [u32::MAX; 16],
             ime: [0; 2],
             ie: [0; 2],
@@ -226,6 +234,8 @@ impl Sistema {
         self.pag_obj_b = [u32::MAX; 8];
         self.ext_bg = [[u32::MAX; 4]; 2];
         self.ext_obj = [u32::MAX; 2];
+        self.tex_slot = [u32::MAX; 4];
+        self.tex_pal = [u32::MAX; 8];
         self.pag_arm7 = [u32::MAX; 16];
         // (desplazamiento dentro de `vram`, tamaño en bytes) de cada banco
         const BANCOS: [(u32, u32); 9] = [
@@ -277,6 +287,16 @@ impl Sistema {
                         self.ext_bg[0][r + 1] = off + 0x2000;
                     }
                     (5 | 6, 5) => self.ext_obj[0] = off,
+                    (0..=3, 3) => {
+                        if p == 0 {
+                            self.tex_slot[(ofs & 3) as usize] = base;
+                        }
+                    }
+                    (4, 3) => self.tex_pal[p as usize % 8] = off,
+                    (5 | 6, 3) => {
+                        let i = ((ofs & 1) + (ofs & 2) * 2) as usize;
+                        self.tex_pal[i % 8] = off;
+                    }
                     (7, 2) => {
                         self.ext_bg[1][(p as usize * 2) % 4] = off;
                         self.ext_bg[1][(p as usize * 2 + 1) % 4] = off + 0x2000;
@@ -366,7 +386,7 @@ impl Sistema {
     }
     fn escribir_byte9(&mut self, a: u32, v: u8) {
         if a >> 2 == vigilar() >> 2 && vigilar() != 0 {
-            eprintln!("ARM9 escribe {:08x} <- {:02x}", a, v);
+            eprintln!("ARM9 escribe {:08x} <- {:02x} pc={:08x}", a, v, self.pc_dbg);
         }
         if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
             self.dtcm[(a - self.dtcm_base) as usize] = v;
@@ -500,7 +520,7 @@ impl Bus for Bus9<'_> {
             return self.0.io_escribir32(0, a, v);
         }
         if a == vigilar() {
-            eprintln!("ARM9 escribe32 {:08x} <- {:08x}", a, v);
+            eprintln!("ARM9 escribe32 {:08x} <- {:08x} pc={:08x}", a, v, self.0.pc_dbg);
         }
         if a >> 24 == 2 && !(self.0.dtcm_activa && a.wrapping_sub(self.0.dtcm_base) < 0x4000) {
             let i = (a as usize) & (RAM - 1);
