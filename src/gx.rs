@@ -687,9 +687,16 @@ impl Gx {
         if self.lista.len() >= 4096 {
             return;
         }
-        let mut a: Vec<Cv> = vs.to_vec();
-        a = recortar(&a, |v| v.z + v.w); // plano cercano: z >= -w
-        a = recortar(&a, |v| v.w - v.z); // plano lejano: z <= w
+        // camino rápido: si ningún vértice queda fuera de los planos cercano y lejano, no hay nada que recortar
+        let dentro = vs.iter().all(|v| v.z + v.w >= 0.0 && v.w - v.z >= 0.0);
+        let recortado: Vec<Cv>;
+        let a: &[Cv] = if dentro {
+            vs
+        } else {
+            let t = recortar(vs, |v| v.z + v.w); // plano cercano: z >= -w
+            recortado = recortar(&t, |v| v.w - v.z); // plano lejano: z <= w
+            &recortado
+        };
         if a.len() < 3 {
             self.polys_clip += 1;
             return;

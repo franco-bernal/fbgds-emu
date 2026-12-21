@@ -65,17 +65,34 @@ impl Sistema {
         for i in 0..16 {
             self.audio_sincronizar(i);
         }
+        // los registros de cada canal no cambian dentro de una llamada: se leen una sola vez
+        let mut cfg = [(0u32, 0.0f64, 0.0f32, 0.0f32, 0.0f32); 16];
+        for i in 0..16 {
+            if !self.audio.canales[i].activo {
+                continue;
+            }
+            let base = 0x400 + i * 16;
+            let cnt = self.io7_32(base);
+            let tmr = (self.io7[base + 8] as u32 | (self.io7[base + 9] as u32) << 8) as f64;
+            let periodo = (65536.0 - tmr).max(1.0);
+            let pasos = RELOJ / TASA / periodo;
+            let vol = (cnt & 0x7F) as f32 / 128.0;
+            let div = match (cnt >> 8) & 3 {
+                0 => 1.0,
+                1 => 0.5,
+                2 => 0.25,
+                _ => 1.0 / 16.0,
+            };
+            let pan = ((cnt >> 16) & 0x7F) as f32;
+            cfg[i] = (cnt, pasos, vol, div, pan);
+        }
         for _ in 0..n {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             for i in 0..16 {
                 if !self.audio.canales[i].activo {
                     continue;
                 }
-                let base = 0x400 + i * 16;
-                let cnt = self.io7_32(base);
-                let tmr = (self.io7[base + 8] as u32 | (self.io7[base + 9] as u32) << 8) as f64;
-                let periodo = (65536.0 - tmr).max(1.0);
-                let pasos = RELOJ / TASA / periodo;
+                let (cnt, pasos, vol, div, pan) = cfg[i];
                 self.audio.canales[i].frac += pasos;
                 while self.audio.canales[i].frac >= 1.0 && self.audio.canales[i].activo {
                     self.audio.canales[i].frac -= 1.0;
@@ -86,14 +103,6 @@ impl Sistema {
                 // PCM y ADPCM se interpolan entre muestras (como hace melonDS); PSG y ruido no.
                 let con_muestras = i < 8 || (cnt >> 29) & 3 != 3;
                 let s = if con_muestras { (c.previo as f32 + (c.actual - c.previo) as f32 * c.frac as f32) / 32768.0 } else { c.actual as f32 / 32768.0 };
-                let vol = (cnt & 0x7F) as f32 / 128.0;
-                let div = match (cnt >> 8) & 3 {
-                    0 => 1.0,
-                    1 => 0.5,
-                    2 => 0.25,
-                    _ => 1.0 / 16.0,
-                };
-                let pan = ((cnt >> 16) & 0x7F) as f32;
                 let v = s * vol * div;
                 l += v * (128.0 - pan) / 128.0;
                 r += v * pan / 128.0;

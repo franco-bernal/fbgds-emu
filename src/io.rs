@@ -548,8 +548,15 @@ impl Sistema {
         let mut o = d.origen_int;
         let mut dest = d.destino_int;
         let dest0 = d.destino_int;
+        // camino rápido: palabras de 32 bits hacia la cola de comandos 3D
+        let a_cola = proc == 0 && ancho32 && (dest0 & !0x3F) == 0x0400_0400 && paso_destino == 0;
         for _ in 0..d.cuenta_int {
-            if proc == 0 {
+            if a_cola {
+                let v = Bus9(self).leer32(o);
+                self.escr = self.escr.wrapping_add(1);
+                self.gx.escribir_fifo(v);
+                self.gx_revisar();
+            } else if proc == 0 {
                 let mut b = Bus9(self);
                 if ancho32 {
                     let v = b.leer32(o);
