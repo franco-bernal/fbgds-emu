@@ -107,6 +107,7 @@ impl Sistema {
             for motor in 0..2 {
                 self.linea_motor(motor, y);
             }
+            self.captura_linea(y);
         }
         // avance de los puntos de referencia afines
         for m in 0..2 {
@@ -117,6 +118,62 @@ impl Sistema {
                 self.video.ref_x[m][i] += pb;
                 self.video.ref_y[m][i] += pd;
             }
+        }
+    }
+
+    /// Captura de pantalla (DISPCAPCNT, 0x04000064, solo motor A): guarda la línea en un banco de VRAM.
+    fn captura_linea(&mut self, y: usize) {
+        let cap = self.reg32(0, 0x64);
+        if cap & 0x8000_0000 == 0 {
+            return;
+        }
+        let alto = match (cap >> 20) & 3 {
+            0 => 64,
+            1 => 64,
+            2 => 128,
+            _ => 192,
+        };
+        let ancho = if (cap >> 20) & 3 == 0 { 128 } else { 256 };
+        if y < alto {
+            let dispcnt = self.reg32(0, 0);
+            let eva = (cap & 0x1F).min(16);
+            let evb = ((cap >> 8) & 0x1F).min(16);
+            let banco_dest = ((cap >> 16) & 3) as usize;
+            let desp_dest = ((cap >> 18) & 3) as usize * 0x8000;
+            let fuente_a_3d = cap & (1 << 24) != 0;
+            let fuente_b_fifo = cap & (1 << 25) != 0;
+            let desp_b = ((cap >> 26) & 3) as usize * 0x8000;
+            let modo = (cap >> 29) & 3;
+            let banco_b = ((dispcnt >> 18) & 3) as usize;
+            for x in 0..ancho {
+                let pa = if fuente_a_3d { self.gx.fb[y * ANCHO + x] } else { self.video.a[y * ANCHO + x] };
+                let ao = if fuente_a_3d && pa == 0 { 0 } else { 1 };
+                let pb = if fuente_b_fifo {
+                    0u16
+                } else {
+                    let o = banco_b * 0x20000 + ((desp_b + (y * 256 + x) * 2) & 0x1FFFF);
+                    self.vram[o] as u16 | (self.vram[o + 1] as u16) << 8
+                };
+                let c555 = |p: u32| -> u16 { ((p & 0xFF) >> 3) as u16 | (((p >> 8) & 0xFF) >> 3) as u16 * 32 | (((p >> 16) & 0xFF) >> 3) as u16 * 1024 };
+                let a555 = c555(pa);
+                let rgb = |c: u16, sh: u32| -> u32 { ((c >> sh) & 31) as u32 };
+                let r = match modo {
+                    0 => a555,
+                    1 => pb & 0x7FFF,
+                    _ => {
+                        let m = |sh: u32| ((rgb(a555, sh) * eva + rgb(pb, sh) * evb) / 16).min(31) as u16;
+                        m(0) | m(5) << 5 | m(10) << 10
+                    }
+                };
+                let alfa = if modo == 1 { pb & 0x8000 } else if ao == 1 { 0x8000 } else { 0 };
+                let o = banco_dest * 0x20000 + ((desp_dest + (y * 256 + x) * 2) & 0x1FFFF);
+                let v = r | alfa;
+                self.vram[o] = v as u8;
+                self.vram[o + 1] = (v >> 8) as u8;
+            }
+        }
+        if y == 191 {
+            self.io9[0x64 + 3] &= 0x7F; // la captura termina al acabar el cuadro
         }
     }
 
@@ -195,29 +252,119 @@ impl Sistema {
             self.linea_objetos(motor, y, dispcnt, &mut objetos);
         }
         let fondo = self.paleta(motor, false, 0);
-        for p in salida.iter_mut() {
-            *p = fondo;
-        }
-        // de menor a mayor prioridad; a igual prioridad el objeto queda sobre los fondos y el fondo 0 sobre el 3
-        for p in (0..4u8).rev() {
-            for bg in (0..4).rev() {
-                if prio[bg] == p && dispcnt & (0x100 << bg) != 0 {
-                    let f = &fondos[bg];
+        let bldcnt = self.reg16(motor, 0x50) as u32;
+        let modo_efecto = (bldcnt >> 6) & 3;
+        let hay_ventanas = dispcnt & 0xE000 != 0;
+        if modo_efecto == 0 && !hay_ventanas {
+            for p in salida.iter_mut() {
+                *p = fondo;
+            }
+            // de menor a mayor prioridad; a igual prioridad el objeto queda sobre los fondos y el fondo 0 sobre el 3
+            for p in (0..4u8).rev() {
+                for bg in (0..4).rev() {
+                    if prio[bg] == p && dispcnt & (0x100 << bg) != 0 {
+                        let f = &fondos[bg];
+                        for x in 0..ANCHO {
+                            if f[x] != TRANSPARENTE {
+                                salida[x] = f[x];
+                            }
+                        }
+                    }
+                }
+                if dispcnt & 0x1000 != 0 {
                     for x in 0..ANCHO {
-                        if f[x] != TRANSPARENTE {
-                            salida[x] = f[x];
+                        if objetos[x].0 != TRANSPARENTE && objetos[x].1 == p {
+                            salida[x] = objetos[x].0;
                         }
                     }
                 }
             }
-            if dispcnt & 0x1000 != 0 {
-                for x in 0..ANCHO {
-                    if objetos[x].0 != TRANSPARENTE && objetos[x].1 == p {
-                        salida[x] = objetos[x].0;
+            return;
+        }
+
+        // Camino completo: ventanas y efectos de mezcla (BLDCNT/BLDALPHA/BLDY).
+        let mascara_ventana = self.mascara_ventanas(motor, y, dispcnt);
+        let alfa = self.reg16(motor, 0x52) as u32;
+        let eva = (alfa & 0x1F).min(16);
+        let evb = ((alfa >> 8) & 0x1F).min(16);
+        let evy = (self.reg16(motor, 0x54) as u32 & 0x1F).min(16);
+        let objetivo1 = bldcnt & 0x3F;
+        let objetivo2 = (bldcnt >> 8) & 0x3F;
+        for x in 0..ANCHO {
+            let wf = mascara_ventana[x] as u32;
+            // las dos capas visibles más altas: (color, bit de capa)
+            let mut sup: [(u32, u32); 2] = [(fondo, 0x20), (fondo, 0x20)];
+            let mut n = 0;
+            'busca: for p in 0..4u8 {
+                if dispcnt & 0x1000 != 0 && wf & 0x10 != 0 && objetos[x].0 != TRANSPARENTE && objetos[x].1 == p {
+                    sup[n] = (objetos[x].0, 0x10);
+                    n += 1;
+                    if n == 2 {
+                        break 'busca;
+                    }
+                }
+                for bg in 0..4 {
+                    if prio[bg] == p && dispcnt & (0x100 << bg) != 0 && wf & (1 << bg) != 0 && fondos[bg][x] != TRANSPARENTE {
+                        sup[n] = (fondos[bg][x], 1 << bg);
+                        n += 1;
+                        if n == 2 {
+                            break 'busca;
+                        }
                     }
                 }
             }
+            if n == 1 {
+                sup[1] = (fondo, 0x20);
+            }
+            let (mut c, capa) = sup[0];
+            if wf & 0x20 != 0 && objetivo1 & capa != 0 {
+                match modo_efecto {
+                    1 if objetivo2 & sup[1].1 != 0 => c = mezcla_alfa(c, sup[1].0, eva, evb),
+                    2 => c = mezclar_brillo(c, evy, true),
+                    3 => c = mezclar_brillo(c, evy, false),
+                    _ => {}
+                }
+            }
+            salida[x] = c;
         }
+    }
+
+    /// Para cada píxel de la línea: bits 0-3 fondos, 4 objetos, 5 efectos permitidos.
+    fn mascara_ventanas(&self, motor: usize, y: usize, dispcnt: u32) -> [u8; ANCHO] {
+        let mut m = [0x3Fu8; ANCHO];
+        if dispcnt & 0xE000 == 0 {
+            return m;
+        }
+        let winin = self.reg16(motor, 0x48) as u32;
+        let winout = self.reg16(motor, 0x4A) as u32;
+        let fuera = (winout & 0x3F) as u8;
+        for p in m.iter_mut() {
+            *p = fuera;
+        }
+        // la ventana 0 manda sobre la 1
+        for w in (0..2).rev() {
+            if dispcnt & (0x2000 << w) == 0 {
+                continue;
+            }
+            let h = self.reg16(motor, 0x40 + w * 2) as usize;
+            let v = self.reg16(motor, 0x44 + w * 2) as usize;
+            let (x1, mut x2) = (h >> 8, h & 0xFF);
+            let (y1, mut y2) = (v >> 8, v & 0xFF);
+            if x2 > ANCHO || x1 > x2 {
+                x2 = ANCHO;
+            }
+            if y2 > 192 || y1 > y2 {
+                y2 = 192;
+            }
+            if y < y1 || y >= y2 {
+                continue;
+            }
+            let flags = ((winin >> (w * 8)) & 0x3F) as u8;
+            for x in x1..x2.min(ANCHO) {
+                m[x] = flags;
+            }
+        }
+        m
     }
 
     /// Trozo de VRAM de fondos desde `off` hasta el final de su página de 16 KB.
@@ -544,4 +691,9 @@ fn mezclar_brillo(c: u32, f: u32, aclarar: bool) -> u32 {
         }
     };
     0xFF00_0000 | canal((c >> 16) & 0xFF) << 16 | canal((c >> 8) & 0xFF) << 8 | canal(c & 0xFF)
+}
+
+fn mezcla_alfa(a: u32, b: u32, eva: u32, evb: u32) -> u32 {
+    let canal = |s: u32| -> u32 { (((a >> s) & 0xFF) * eva + ((b >> s) & 0xFF) * evb) / 16 };
+    0xFF00_0000 | canal(16).min(255) << 16 | canal(8).min(255) << 8 | canal(0).min(255)
 }
