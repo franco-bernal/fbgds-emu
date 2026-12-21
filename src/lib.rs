@@ -2,6 +2,7 @@
 //! Etapa 1: los dos procesadores (ARM9 = ARMv5TE y ARM7 = ARMv4T) con un bus abstracto.
 
 pub mod bus;
+mod backup;
 mod bios;
 mod boot;
 mod cart;

@@ -11,7 +11,8 @@ fn main() {
     let mut k = 0;
     for f in 0..total {
         while k < ev.len() && ev[k].0 <= f { n.teclas(ev[k].1); k += 1; }
-        if std::env::var("TOQUE").is_ok() { let (tx, ty) = std::env::var("TOQUE").unwrap().split_once(',').map(|(a, b)| (a.parse().unwrap_or(128), b.parse().unwrap_or(96))).unwrap_or((128, 96)); n.toque(if f % 120 < 10 { Some((tx, ty)) } else { None }); }
+        let hasta: u32 = std::env::var("TOQUE_HASTA").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
+        if std::env::var("TOQUE").is_ok() && f < hasta { let (tx, ty) = std::env::var("TOQUE").unwrap().split_once(',').map(|(a, b)| (a.parse().unwrap_or(128), b.parse().unwrap_or(96))).unwrap_or((128, 96)); n.toque(if f % 120 < 10 { Some((tx, ty)) } else { None }); }
         n.cuadro();
         if cada > 0 && f % cada == cada - 1 || f == total - 1 {
             let mut out = Vec::new();

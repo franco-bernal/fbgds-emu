@@ -95,6 +95,11 @@ impl Sistema {
             0x280 => self.div_cnt,
             0x2B0 => self.sqrt_cnt,
             0x304 => self.powcnt1,
+            0x1A0 => crudo16(self.io(proc), off) & !0x0080, // AUXSPICNT: la transferencia es instantánea (nunca ocupado)
+            0x1A2 => self.aux_dato as u16,
+            // GXSTAT (sin motor 3D): cola de comandos vacía y menos de la mitad llena, motor libre
+            0x600 if proc == 0 => 0,
+            0x602 if proc == 0 => 0x0600 | (crudo16(self.io(proc), 0x602) & 0xC000),
             _ => crudo16(self.io(proc), off),
         }
     }
@@ -223,6 +228,17 @@ impl Sistema {
                 self.rtc_escribir(v);
                 return;
             }
+            0x1A2 => {
+                let cnt = crudo16(self.io(proc), 0x1A0);
+                if cnt & 0x8000 != 0 {
+                    let r = self.guardado.transferir(v as u8, cnt & 0x40 != 0);
+                    if std::env::var("TRAZA_AUX").is_ok() {
+                        eprintln!("AUX{} cnt={:04x} <- {:02x} -> {:02x}", proc, cnt, v as u8, r);
+                    }
+                    self.aux_dato = r;
+                }
+                return;
+            }
             0x1A0 => {
                 self.io(proc)[off] = v as u8;
                 self.io(proc)[off + 1] = (v >> 8) as u8;
@@ -287,7 +303,8 @@ impl Sistema {
                         let c = d.cuenta & (max - 1);
                         d.cuenta_int = if c == 0 { max } else { c };
                         let timing = if proc == 0 { (v >> 11) & 7 } else { (v >> 12) & 3 };
-                        if timing == 0 {
+                        if timing == 0 || (proc == 0 && timing == 7) {
+                            // inicio 7 en ARM9 = cola de geometría; sin motor 3D siempre está lista
                             self.dma_ejecutar(proc, n);
                         } else if (proc == 0 && timing == 5) || (proc == 1 && timing == 2) {
                             self.dma_cartucho();
