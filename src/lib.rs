@@ -8,7 +8,7 @@ mod bios;
 mod boot;
 mod cart;
 mod cpu;
-mod gx;
+pub mod gx;
 mod io;
 mod rtc;
 pub mod sistema;
@@ -85,4 +85,22 @@ pub fn traza(nombre: &str) -> bool {
 #[cfg(target_arch = "wasm32")]
 pub fn traza(_nombre: &str) -> bool {
     false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::time::Instant as Reloj;
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+pub struct Reloj;
+#[cfg(target_arch = "wasm32")]
+impl Reloj {
+    #[inline(always)]
+    pub fn now() -> Reloj { Reloj }
+    #[inline(always)]
+    pub fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
+}
+#[cfg(target_arch = "wasm32")]
+impl std::ops::Sub for Reloj {
+    type Output = std::time::Duration;
+    fn sub(self, _o: Reloj) -> std::time::Duration { std::time::Duration::ZERO }
 }

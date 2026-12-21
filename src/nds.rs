@@ -46,8 +46,12 @@ impl Nds {
             self.ejecutar_cpus_depurando(n9, n7);
             return;
         }
+        let t0 = crate::Reloj::now();
         Self::correr::<0>(&mut self.sis, &mut self.c9, n9);
+        let t1 = crate::Reloj::now();
         Self::correr::<1>(&mut self.sis, &mut self.c7, n7);
+        self.sis.perf[0] += (t1 - t0).as_nanos() as u64;
+        self.sis.perf[7] += t1.elapsed().as_nanos() as u64;
     }
 
     /// Camino rápido: ejecuta `n` instrucciones de un procesador.
@@ -202,14 +206,11 @@ impl Nds {
         }
         // primera parte de la línea (zona visible)
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = std::time::Instant::now();
+        let t0 = crate::Reloj::now();
         self.ejecutar_cpus(INSTR9_LINEA * 256 / 355, INSTR7_LINEA * 256 / 355);
+
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.sis.perf[0] += t0.elapsed().as_nanos() as u64;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let t1 = std::time::Instant::now();
+        let t1 = crate::Reloj::now();
         if (v as usize) < ALTO {
             self.sis.video_linea(v as usize);
         }
@@ -229,7 +230,9 @@ impl Nds {
         }
         self.ejecutar_cpus(INSTR9_LINEA - INSTR9_LINEA * 256 / 355, INSTR7_LINEA - INSTR7_LINEA * 256 / 355);
         self.sis.avanzar_timers(CICLOS_BUS_LINEA);
+        let ta = crate::Reloj::now();
         self.sis.audio_linea();
+        self.sis.perf[8] += ta.elapsed().as_nanos() as u64;
         self.sis.vcount = ((v + 1) % LINEAS) as u16;
     }
 

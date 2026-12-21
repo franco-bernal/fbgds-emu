@@ -72,7 +72,7 @@ pub struct Sistema {
     pub ext_obj: [u32; 2],
     pub gx: crate::gx::Gx,
     pub pc_dbg: u32,
-    pub perf: [u64; 4],
+    pub perf: [u64; 16],
     /// Cuenta de escrituras de las CPU y lecturas con efecto (FIFO, cartucho): sirve para detectar bucles de espera.
     pub escr: u64,
     pub pal_sucia: bool,
@@ -136,6 +136,10 @@ pub struct Sistema {
     pub spi_salida: u8,
     pub spi_valor: u16,
     pub video: crate::video::Video,
+    /// Tablas de páginas de 4 KB (0x00000000..0x03FFFFFF): puntero al inicio de la página o 0.
+    pub pag9: Vec<usize>,
+    pub pag7l: Vec<usize>,
+    pub pag7e: Vec<usize>,
 }
 
 impl Sistema {
@@ -172,7 +176,7 @@ impl Sistema {
             ext_obj: [u32::MAX; 2],
             gx: crate::gx::Gx::nuevo(),
             pc_dbg: 0,
-            perf: [0; 4],
+            perf: [0; 16],
             escr: 0,
             pal_sucia: true,
             sin_dibujo: false,
@@ -227,6 +231,31 @@ impl Sistema {
             spi_salida: 0,
             spi_valor: 0,
             video: crate::video::Video::nuevo(),
+            pag9: vec![0; 0x4000],
+            pag7l: vec![0; 0x4000],
+            pag7e: vec![0; 0x4000],
+        }
+    }
+
+    /// Recalcula las tablas de páginas de memoria plana (tras cambiar CP15 o WRAMCNT).
+    pub fn remapear_mem(&mut self) {
+        for p in 0..0x4000usize {
+            let a = (p as u32) << 12;
+            let v9 = match self.plano9(a) {
+                Some((m, i)) => m.as_ptr() as usize + i,
+                None => 0,
+            };
+            let v7l = match self.plano7(a) {
+                Some((m, i)) => m.as_ptr() as usize + i,
+                None => 0,
+            };
+            let v7e = match self.plano7_mut(a) {
+                Some((m, i)) => m.as_ptr() as usize + i,
+                None => 0,
+            };
+            self.pag9[p] = v9;
+            self.pag7l[p] = v7l;
+            self.pag7e[p] = v7e;
         }
     }
 
@@ -568,15 +597,27 @@ pub struct Bus9<'a>(pub &'a mut Sistema);
 /// Vista del ARM7 sobre el sistema.
 pub struct Bus7<'a>(pub &'a mut Sistema);
 
+macro_rules! pag {
+    ($t:expr, $a:expr) => {
+        if $a >> 26 == 0 { unsafe { *$t.get_unchecked(($a >> 12) as usize) } } else { 0 }
+    };
+}
+
 impl Bus for Bus9<'_> {
+    #[inline]
     fn leer8(&mut self, a: u32) -> u8 {
+        let p = pag!(self.0.pag9, a);
+        if p != 0 {
+            return unsafe { *((p + (a & 0xFFF) as usize) as *const u8) };
+        }
         self.0.leer_byte9(a)
     }
     #[inline]
     fn leer16(&mut self, a: u32) -> u16 {
         let a = a & !1;
-        if let Some((m, i)) = self.0.plano9(a) {
-            return u16::from_le_bytes([m[i], m[i + 1]]);
+        let p = pag!(self.0.pag9, a);
+        if p != 0 {
+            return u16::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u16) });
         }
         if a >> 24 == 4 {
             return self.0.io_leer16(0, a);
@@ -586,27 +627,33 @@ impl Bus for Bus9<'_> {
     #[inline]
     fn leer32(&mut self, a: u32) -> u32 {
         let a = a & !3;
-        if let Some((m, i)) = self.0.plano9(a) {
-            return u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+        let p = pag!(self.0.pag9, a);
+        if p != 0 {
+            return u32::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u32) });
         }
         if a >> 24 == 4 {
             return self.0.io_leer32(0, a);
         }
         self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
     }
+    #[inline]
     fn escribir8(&mut self, a: u32, v: u8) {
         self.0.escr = self.0.escr.wrapping_add(1);
+        let p = pag!(self.0.pag9, a);
+        if p != 0 {
+            unsafe { *((p + (a & 0xFFF) as usize) as *mut u8) = v };
+            return;
+        }
         self.0.escribir_byte9(a, v)
     }
     #[inline]
     fn escribir16(&mut self, a: u32, v: u16) {
         let a = a & !1;
         self.0.escr = self.0.escr.wrapping_add(1);
-        if vigilar() == 0 {
-            if let Some((m, i)) = self.0.plano9_mut(a) {
-                m[i..i + 2].copy_from_slice(&v.to_le_bytes());
-                return;
-            }
+        let p = pag!(self.0.pag9, a);
+        if p != 0 {
+            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u16, v.to_le()) };
+            return;
         }
         if a >> 24 == 4 {
             return self.0.io_escribir16(0, a, v);
@@ -618,11 +665,10 @@ impl Bus for Bus9<'_> {
     fn escribir32(&mut self, a: u32, v: u32) {
         let a = a & !3;
         self.0.escr = self.0.escr.wrapping_add(1);
-        if vigilar() == 0 {
-            if let Some((m, i)) = self.0.plano9_mut(a) {
-                m[i..i + 4].copy_from_slice(&v.to_le_bytes());
-                return;
-            }
+        let p = pag!(self.0.pag9, a);
+        if p != 0 {
+            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u32, v.to_le()) };
+            return;
         }
         if a >> 24 == 4 {
             return self.0.io_escribir32(0, a, v);
@@ -668,20 +714,27 @@ impl Bus for Bus9<'_> {
             }
             _ => {}
         }
+        if cn == 1 || cn == 9 {
+            s.remapear_mem();
+        }
     }
 }
 
 impl Bus for Bus7<'_> {
+    #[inline]
     fn leer8(&mut self, a: u32) -> u8 {
+        let p = pag!(self.0.pag7l, a);
+        if p != 0 {
+            return unsafe { *((p + (a & 0xFFF) as usize) as *const u8) };
+        }
         self.0.leer_byte7(a)
     }
     #[inline]
     fn leer16(&mut self, a: u32) -> u16 {
         let a = a & !1;
-        if self.0.traza.is_none() {
-            if let Some((m, i)) = self.0.plano7(a) {
-                return u16::from_le_bytes([m[i], m[i + 1]]);
-            }
+        let p = pag!(self.0.pag7l, a);
+        if p != 0 {
+            return u16::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u16) });
         }
         if a >> 24 == 4 {
             return self.0.io_leer16(1, a);
@@ -691,29 +744,33 @@ impl Bus for Bus7<'_> {
     #[inline]
     fn leer32(&mut self, a: u32) -> u32 {
         let a = a & !3;
-        if self.0.traza.is_none() {
-            if let Some((m, i)) = self.0.plano7(a) {
-                return u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
-            }
+        let p = pag!(self.0.pag7l, a);
+        if p != 0 {
+            return u32::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u32) });
         }
         if a >> 24 == 4 {
             return self.0.io_leer32(1, a);
         }
         self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
     }
+    #[inline]
     fn escribir8(&mut self, a: u32, v: u8) {
         self.0.escr = self.0.escr.wrapping_add(1);
+        let p = pag!(self.0.pag7e, a);
+        if p != 0 {
+            unsafe { *((p + (a & 0xFFF) as usize) as *mut u8) = v };
+            return;
+        }
         self.0.escribir_byte7(a, v)
     }
     #[inline]
     fn escribir16(&mut self, a: u32, v: u16) {
         let a = a & !1;
         self.0.escr = self.0.escr.wrapping_add(1);
-        if vigilar() == 0 && self.0.traza.is_none() {
-            if let Some((m, i)) = self.0.plano7_mut(a) {
-                m[i..i + 2].copy_from_slice(&v.to_le_bytes());
-                return;
-            }
+        let p = pag!(self.0.pag7e, a);
+        if p != 0 {
+            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u16, v.to_le()) };
+            return;
         }
         if a >> 24 == 4 {
             return self.0.io_escribir16(1, a, v);
@@ -725,11 +782,10 @@ impl Bus for Bus7<'_> {
     fn escribir32(&mut self, a: u32, v: u32) {
         let a = a & !3;
         self.0.escr = self.0.escr.wrapping_add(1);
-        if vigilar() == 0 && self.0.traza.is_none() {
-            if let Some((m, i)) = self.0.plano7_mut(a) {
-                m[i..i + 4].copy_from_slice(&v.to_le_bytes());
-                return;
-            }
+        let p = pag!(self.0.pag7e, a);
+        if p != 0 {
+            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u32, v.to_le()) };
+            return;
         }
         if a >> 24 == 4 {
             return self.0.io_escribir32(1, a, v);

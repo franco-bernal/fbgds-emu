@@ -94,6 +94,7 @@ impl<'a> MemTex<'a> {
     fn media(&self, a: u32) -> u16 {
         self.byte(a) as u16 | (self.byte(a + 1) as u16) << 8
     }
+    #[inline(always)]
     fn pal(&self, a: u32) -> u16 {
         let p = self.paleta[((a >> 14) & 7) as usize];
         if p == u32::MAX {
@@ -154,6 +155,9 @@ pub struct Gx {
     pub swap_param: u32,
     pub fb: Vec<u32>,
     zb: Vec<f32>,
+    cache_pal: Vec<(u32, [u32; 256])>,
+    pub cnt: [u64; 8],
+    pub modo_prueba: u32,
     pub invertir_cara: bool,
     pub polys: usize,
     pub cuentas: [u32; 256],
@@ -253,6 +257,9 @@ impl Gx {
             swap_param: 0,
             fb: vec![0; ANCHO * ALTO],
             zb: vec![f32::INFINITY; ANCHO * ALTO],
+            cache_pal: Vec::new(),
+            cnt: [0; 8],
+            modo_prueba: 0,
             invertir_cara: false,
             polys: 0,
             cuentas: [0; 256],
@@ -277,8 +284,10 @@ impl Gx {
         self.params.push(w);
         let c = self.cmds[self.icmd];
         if self.params.len() >= PARAMS[c as usize] as usize {
-            let p = std::mem::take(&mut self.params);
+            let mut p = std::mem::take(&mut self.params);
             self.ejecutar(c, &p);
+            p.clear();
+            self.params = p;
             self.icmd += 1;
             self.avanzar();
         }
@@ -312,8 +321,10 @@ impl Gx {
         }
         self.dir_params.push(v);
         if self.dir_params.len() >= PARAMS[c as usize] as usize {
-            let p = std::mem::take(&mut self.dir_params);
+            let mut p = std::mem::take(&mut self.dir_params);
             self.ejecutar(c, &p);
+            p.clear();
+            self.dir_params = p;
         }
     }
 
@@ -755,6 +766,8 @@ impl Gx {
         }
         let lista = std::mem::take(&mut self.lista);
         self.polys = lista.len();
+        self.cache_pal.clear();
+        self.cnt[6] += lista.len() as u64; self.cnt[7] += 1;
         let texturas = disp3dcnt & 1 != 0;
         let prueba_alfa = disp3dcnt & 4 != 0;
         let ref_alfa = 0u32;
@@ -782,6 +795,47 @@ impl Gx {
         let _ = &lista;
     }
 
+    /// Prepara el muestreo rápido de la textura del polígono: datos contiguos y tabla de colores ya convertida.
+    fn preparar_tex<'a>(&mut self, p: &Poligono, mem: &MemTex<'a>) -> Option<(&'a [u8], usize)> {
+        let fmt = (p.tex >> 26) & 7;
+        let ancho = 8usize << ((p.tex >> 20) & 7);
+        let alto = 8usize << ((p.tex >> 23) & 7);
+        let bytes = match fmt {
+            1 | 4 | 6 => ancho * alto,
+            2 => ancho * alto / 4,
+            3 => ancho * alto / 2,
+            _ => return None,
+        };
+        let base = (p.tex & 0xFFFF) * 8;
+        let slot = mem.slot[((base >> 17) & 3) as usize];
+        let off = (base & 0x1FFFF) as usize;
+        if slot == u32::MAX || off + bytes > 0x20000 || slot as usize + 0x20000 > mem.vram.len() {
+            return None;
+        }
+        let datos = &mem.vram[slot as usize + off..slot as usize + off + bytes];
+        let (n, pb) = match fmt {
+            1 => (32, p.pal * 16),
+            2 => (4, p.pal * 8),
+            3 => (16, p.pal * 16),
+            4 => (256, p.pal * 16),
+            _ => (8, p.pal * 16),
+        };
+        let clave = pb | fmt << 28;
+        let i = match self.cache_pal.iter().position(|e| e.0 == clave) {
+            Some(i) => i,
+            None => {
+                let mut t = [0u32; 256];
+                for (k, e) in t.iter_mut().enumerate().take(n) {
+                    let (r, g, b) = c555(mem.pal(pb + k as u32 * 2));
+                    *e = r | g << 8 | b << 16;
+                }
+                self.cache_pal.push((clave, t));
+                self.cache_pal.len() - 1
+            }
+        };
+        Some((datos, i))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn triangulo(&mut self, a: &Sv, b: &Sv, c: &Sv, p: &Poligono, mem: &MemTex, texturas: bool, translucido: bool) {
         let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
@@ -799,69 +853,221 @@ impl Gx {
         let decal_igual = p.attr & 0x4000 != 0;
         let escribe_z = !translucido || p.attr & 0x800 != 0;
         let inv = 1.0 / area;
+        let rapida = if usa_tex { self.preparar_tex(p, mem) } else { None };
+        // textura comprimida 4x4: datos e información contiguos
+        let comp: Option<(&[u8], &[u8])> = if usa_tex && tfmt == 5 {
+            let base = (p.tex & 0xFFFF) * 8;
+            let nslot = (base >> 17) & 3;
+            let slot = mem.slot[nslot as usize];
+            let slot_i = mem.slot[(nslot | 1) as usize];
+            let off = (base & 0x1FFFF) as usize;
+            let bytes = ((8usize << ((p.tex >> 20) & 7)) * (8usize << ((p.tex >> 23) & 7))) / 4;
+            if slot != u32::MAX && slot_i != u32::MAX && off + bytes <= 0x20000 && slot as usize + 0x20000 <= mem.vram.len() && slot_i as usize + 0x20000 <= mem.vram.len() {
+                Some((&mem.vram[slot as usize + off..slot as usize + off + bytes], &mem.vram[slot_i as usize + off / 2..slot_i as usize + off / 2 + bytes / 2]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let tabla: [u32; 256] = match rapida {
+            Some((_, i)) => self.cache_pal[i].1,
+            None => [0; 256],
+        };
+        let t_ancho = 8i32 << ((p.tex >> 20) & 7);
+        let t_alto = 8i32 << ((p.tex >> 23) & 7);
+        let (rep_s, rep_t, esp_s, esp_t) = (p.tex & 0x10000 != 0, p.tex & 0x20000 != 0, p.tex & 0x40000 != 0, p.tex & 0x80000 != 0);
+        let color0 = p.tex & 0x2000_0000 != 0;
+        // pendientes de las funciones de borde respecto a px (para acotar el tramo de cada fila)
+        let b0 = (b.y - c.y) * inv;
+        let b1 = (c.y - a.y) * inv;
+        let b2 = -(b0 + b1);
+        let nopix = self.modo_prueba == 1;
+        if self.modo_prueba == 2 { return; }
+        // --- camino rápido: planos incrementales, sin divisiones por constante ni llamadas por píxel ---
+        let color_cte = a.r == b.r && a.r == c.r && a.g == b.g && a.g == c.g && a.b == b.b && a.b == c.b;
+        const K: f32 = 255.0 / 31.0;
+        // atributos premultiplicados por 1/w, como diferencias respecto al vértice c
+        let (ar, ag, ab_) = (a.r * a.iw * K, a.g * a.iw * K, a.b * a.iw * K);
+        let (br, bg, bb_) = (b.r * b.iw * K, b.g * b.iw * K, b.b * b.iw * K);
+        let (cr, cg, cb_) = (c.r * c.iw * K, c.g * c.iw * K, c.b * c.iw * K);
+        let (as_, at_) = (a.s * a.iw, a.t * a.iw);
+        let (bs_, bt_) = (b.s * b.iw, b.t * b.iw);
+        let (cs_, ct_) = (c.s * c.iw, c.t * c.iw);
+        let (dz0, dz1) = (a.z - c.z, b.z - c.z);
+        let (dw0, dw1) = (a.iw - c.iw, b.iw - c.iw);
+        let pot = |n: i32| n & (n - 1) == 0;
+        let _ = pot;
+        let envolver = |u: i32, tam: i32, rep: bool, esp: bool| -> i32 {
+            if rep {
+                if esp {
+                    let m = u & (tam * 2 - 1);
+                    if m >= tam { tam * 2 - 1 - m } else { m }
+                } else {
+                    u & (tam - 1)
+                }
+            } else if u < 0 {
+                0
+            } else if u >= tam {
+                tam - 1
+            } else {
+                u
+            }
+        };
+        let piso = |v: f32| -> i32 {
+            let i = v as i32;
+            if (i as f32) > v { i - 1 } else { i }
+        };
+        let inv255 = 1.0 / 255.0;
+        let inv31 = 1.0 / 31.0;
+        let (crc, cgc, cbc) = (a.r * K, a.g * K, a.b * K);
         for y in ymin..=ymax {
             let py = y as f32 + 0.5;
-            for x in xmin..=xmax {
+            let a0 = (b.x * (c.y - py) - c.x * (b.y - py)) * inv;
+            let a1 = (c.x * (a.y - py) - a.x * (c.y - py)) * inv;
+            let a2 = 1.0 - a0 - a1;
+            let (mut lo, mut hi) = (xmin as f32, xmax as f32 + 1.0);
+            let mut vacia = false;
+            for (aa, bb) in [(a0, b0), (a1, b1), (a2, b2)] {
+                if bb.abs() < 1e-9 {
+                    if aa < -0.01 {
+                        vacia = true;
+                    }
+                } else {
+                    let x0 = (-1e-4 - aa) / bb;
+                    if bb > 0.0 {
+                        lo = lo.max(x0 - 2.0);
+                    } else {
+                        hi = hi.min(x0 + 2.0);
+                    }
+                }
+            }
+            if vacia || !(lo <= hi) {
+                continue;
+            }
+            let xi = ((lo - 0.5).floor() as i32).max(xmin);
+            let xf = ((hi - 0.5).ceil() as i32).min(xmax);
+            if xi > xf {
+                continue;
+            }
+            if nopix { continue; }
+            let fila = y as usize * ANCHO;
+            let zb_f = &mut self.zb[fila..fila + ANCHO];
+            let fb_f = &mut self.fb[fila..fila + ANCHO];
+            for x in xi..=xf {
                 let px = x as f32 + 0.5;
-                let w0 = ((b.x - px) * (c.y - py) - (c.x - px) * (b.y - py)) * inv;
-                let w1 = ((c.x - px) * (a.y - py) - (a.x - px) * (c.y - py)) * inv;
+                let w0 = a0 + b0 * px;
+                let w1 = a1 + b1 * px;
                 let w2 = 1.0 - w0 - w1;
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
-                let z = w0 * a.z + w1 * b.z + w2 * c.z;
-                let i = y as usize * ANCHO + x as usize;
-                let zb = self.zb[i];
+                let z = c.z + w0 * dz0 + w1 * dz1;
+                let i = x as usize;
+                let zb = zb_f[i];
                 let pasa = if decal_igual { z <= zb + 0.0005 } else { z < zb };
                 if !pasa {
                     continue;
                 }
-                // interpolación con corrección de perspectiva
-                let iw = w0 * a.iw + w1 * b.iw + w2 * c.iw;
+                let iw = c.iw + w0 * dw0 + w1 * dw1;
                 if iw <= 0.0 {
                     continue;
                 }
+                if self.modo_prueba == 3 { fb_f[i] = 0xFF808080; if escribe_z { zb_f[i] = z; } continue; }
                 let k = 1.0 / iw;
-                let f0 = w0 * a.iw * k;
-                let f1 = w1 * b.iw * k;
-                let f2 = w2 * c.iw * k;
-                let mut r = (f0 * a.r + f1 * b.r + f2 * c.r) * 255.0 / 31.0;
-                let mut g = (f0 * a.g + f1 * b.g + f2 * c.g) * 255.0 / 31.0;
-                let mut bl = (f0 * a.b + f1 * b.b + f2 * c.b) * 255.0 / 31.0;
+                let (q0, q1, q2) = (w0 * k, w1 * k, w2 * k);
+                let (mut r, mut g, mut bl) = if color_cte { (crc, cgc, cbc) } else { (q0 * ar + q1 * br + q2 * cr, q0 * ag + q1 * bg + q2 * cg, q0 * ab_ + q1 * bb_ + q2 * cb_) };
                 let mut alfa = alfa_poly;
                 if usa_tex {
-                    let s = f0 * a.s + f1 * b.s + f2 * c.s;
-                    let t = f0 * a.t + f1 * b.t + f2 * c.t;
-                    let (tr, tg, tb, ta) = muestrear(mem, p, s, t);
+                    let s = q0 * as_ + q1 * bs_ + q2 * cs_;
+                    let t = q0 * at_ + q1 * bt_ + q2 * ct_;
+                    let u = envolver(piso(s), t_ancho, rep_s, esp_s) as usize;
+                    let v = envolver(piso(t), t_alto, rep_t, esp_t) as usize;
+                    if self.modo_prueba == 4 { fb_f[i] = 0xFF000000 | (u as u32) << 8 | v as u32; if escribe_z { zb_f[i] = z; } continue; }
+                    let (tr, tg, tb, ta) = match rapida {
+                        Some((datos, _)) => {
+                            let n = v * t_ancho as usize + u;
+                            let (idx, al) = match tfmt {
+                                1 => {
+                                    let bb = datos[n];
+                                    let al = (bb >> 5) as u32;
+                                    ((bb & 31) as usize, (al * 4 + al / 2).min(31))
+                                }
+                                2 => {
+                                    let ix = ((datos[n / 4] >> ((n & 3) * 2)) & 3) as usize;
+                                    (ix, if color0 && ix == 0 { 0 } else { 31 })
+                                }
+                                3 => {
+                                    let ix = ((datos[n / 2] >> ((n & 1) * 4)) & 15) as usize;
+                                    (ix, if color0 && ix == 0 { 0 } else { 31 })
+                                }
+                                4 => {
+                                    let ix = datos[n] as usize;
+                                    (ix, if color0 && ix == 0 { 0 } else { 31 })
+                                }
+                                _ => {
+                                    let bb = datos[n];
+                                    ((bb & 7) as usize, (bb >> 3) as u32)
+                                }
+                            };
+                            let cc = tabla[idx];
+                            (cc & 255, (cc >> 8) & 255, cc >> 16, al)
+                        }
+                        None => match comp {
+                            Some((datos, info_m)) => {
+                                let bloque = (v / 4) * (t_ancho as usize / 4) + u / 4;
+                                let fila = datos[bloque * 4 + (v & 3)];
+                                let ci = ((fila >> ((u & 3) * 2)) & 3) as u32;
+                                let info = info_m[bloque * 2] as u32 | (info_m[bloque * 2 + 1] as u32) << 8;
+                                let pb = p.pal * 16 + (info & 0x3FFF) * 4;
+                                let col = |i: u32| c555(mem.pal(pb + i * 2));
+                                let mezcla = |a: (u32, u32, u32), b: (u32, u32, u32), pa: u32, pb_: u32| ((a.0 * pa + b.0 * pb_) / 8, (a.1 * pa + b.1 * pb_) / 8, (a.2 * pa + b.2 * pb_) / 8);
+                                let (rgb, al) = match (info >> 14, ci) {
+                                    (0, 0..=2) => (col(ci), 31),
+                                    (0, _) => ((0, 0, 0), 0),
+                                    (1, 0) | (1, 1) => (col(ci), 31),
+                                    (1, 2) => (mezcla(col(0), col(1), 4, 4), 31),
+                                    (1, _) => ((0, 0, 0), 0),
+                                    (2, _) => (col(ci), 31),
+                                    (_, 0) | (_, 1) => (col(ci), 31),
+                                    (_, 2) => (mezcla(col(0), col(1), 5, 3), 31),
+                                    _ => (mezcla(col(0), col(1), 3, 5), 31),
+                                };
+                                (rgb.0, rgb.1, rgb.2, al)
+                            }
+                            None => muestrear(mem, p, s, t),
+                        },
+                    };
                     if ta == 0 {
                         continue;
                     }
-                    let taf = ta as f32 / 31.0;
-                    match modo {
-                        1 => {
-                            r = tr as f32 * taf + r * (1.0 - taf);
-                            g = tg as f32 * taf + g * (1.0 - taf);
-                            bl = tb as f32 * taf + bl * (1.0 - taf);
-                        }
-                        _ => {
-                            r = tr as f32 * r / 255.0;
-                            g = tg as f32 * g / 255.0;
-                            bl = tb as f32 * bl / 255.0;
-                            alfa *= taf;
+                    if self.modo_prueba == 5 { fb_f[i] = 0xFF000000 | tb << 16 | tg << 8 | tr; if escribe_z { zb_f[i] = z; } continue; }
+                    if modo == 1 {
+                        let taf = ta as f32 * inv31;
+                        r = tr as f32 * taf + r * (1.0 - taf);
+                        g = tg as f32 * taf + g * (1.0 - taf);
+                        bl = tb as f32 * taf + bl * (1.0 - taf);
+                    } else {
+                        r = tr as f32 * r * inv255;
+                        g = tg as f32 * g * inv255;
+                        bl = tb as f32 * bl * inv255;
+                        if ta != 31 {
+                            alfa *= ta as f32 * inv31;
                         }
                     }
                 }
-                let (r, g, bl) = (r.clamp(0.0, 255.0) as u32, g.clamp(0.0, 255.0) as u32, bl.clamp(0.0, 255.0) as u32);
-                let dst = self.fb[i];
+                let conv = |v: f32| -> u32 { if v >= 255.0 { 255 } else if v > 0.0 { unsafe { v.to_int_unchecked::<i32>() as u32 } } else { 0 } };
+                let (r, g, bl) = (conv(r), conv(g), conv(bl));
+                let dst = fb_f[i];
                 let out = if alfa < 0.99 && dst != 0 {
                     let mez = |s: u32, d: u32| (s as f32 * alfa + d as f32 * (1.0 - alfa)) as u32;
                     0xFF00_0000 | mez(bl, (dst >> 16) & 255) << 16 | mez(g, (dst >> 8) & 255) << 8 | mez(r, dst & 255)
                 } else {
                     0xFF00_0000 | bl << 16 | g << 8 | r
                 };
-                self.fb[i] = out;
+                fb_f[i] = out;
                 if escribe_z {
-                    self.zb[i] = z;
+                    zb_f[i] = z;
                 }
             }
         }

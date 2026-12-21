@@ -237,23 +237,24 @@ impl Sistema {
                 _ => 0,
             };
             match tipo {
-                0 => self.linea_texto(motor, bg, y, dispcnt, &mut fondos[bg]),
-                1 => self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, false),
+                0 => { let _t = crate::Reloj::now(); self.linea_texto(motor, bg, y, dispcnt, &mut fondos[bg]); self.perf[3] += _t.elapsed().as_nanos() as u64; },
+                1 => { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, false); self.perf[4] += _t.elapsed().as_nanos() as u64; },
                 2 => {
                     let cnt = self.reg16(motor, 0x08 + bg * 2);
                     if cnt & 0x80 != 0 {
-                        self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false);
+                        { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false); self.perf[4] += _t.elapsed().as_nanos() as u64; }
                     } else {
-                        self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, true);
+                        { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, true); self.perf[4] += _t.elapsed().as_nanos() as u64; }
                     }
                 }
-                _ => self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false),
+                _ => { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false); self.perf[4] += _t.elapsed().as_nanos() as u64; },
             }
         }
         let mut objetos = [(TRANSPARENTE, 4u8); ANCHO];
         if dispcnt & 0x1000 != 0 {
-            self.linea_objetos(motor, y, dispcnt, &mut objetos);
+            { let _t = crate::Reloj::now(); self.linea_objetos(motor, y, dispcnt, &mut objetos); self.perf[5] += _t.elapsed().as_nanos() as u64; }
         }
+        let _tc = crate::Reloj::now();
         let fondo = self.paleta(motor, false, 0);
         let bldcnt = self.reg16(motor, 0x50) as u32;
         let modo_efecto = (bldcnt >> 6) & 3;
@@ -282,8 +283,10 @@ impl Sistema {
                     }
                 }
             }
+            self.perf[6] += _tc.elapsed().as_nanos() as u64;
             return;
         }
+        self.perf[9] += 1;
 
         // Camino completo: ventanas y efectos de mezcla (BLDCNT/BLDALPHA/BLDY).
         let mascara_ventana = self.mascara_ventanas(motor, y, dispcnt);
@@ -293,31 +296,48 @@ impl Sistema {
         let evy = (self.reg16(motor, 0x54) as u32 & 0x1F).min(16);
         let objetivo1 = bldcnt & 0x3F;
         let objetivo2 = (bldcnt >> 8) & 0x3F;
+        // fondos visibles ordenados por prioridad (y por número a igual prioridad)
+        let mut orden: [(usize, u8); 4] = [(0, 0); 4];
+        let mut nord = 0;
+        for p in 0..4u8 {
+            for bg in 0..4 {
+                if prio[bg] == p && dispcnt & (0x100 << bg) != 0 {
+                    orden[nord] = (bg, p);
+                    nord += 1;
+                }
+            }
+        }
+        let orden = &orden[..nord];
+        let hay_obj = dispcnt & 0x1000 != 0;
         for x in 0..ANCHO {
             let wf = mascara_ventana[x] as u32;
+            let (oc, op) = objetos[x];
+            let mut obj_pend = hay_obj && wf & 0x10 != 0 && oc != TRANSPARENTE;
             // las dos capas visibles más altas: (color, bit de capa)
             let mut sup: [(u32, u32); 2] = [(fondo, 0x20), (fondo, 0x20)];
             let mut n = 0;
-            'busca: for p in 0..4u8 {
-                if dispcnt & 0x1000 != 0 && wf & 0x10 != 0 && objetos[x].0 != TRANSPARENTE && objetos[x].1 == p {
-                    sup[n] = (objetos[x].0, 0x10);
-                    n += 1;
-                    if n == 2 {
-                        break 'busca;
+            'busca: {
+                for &(bg, pr) in orden {
+                    if obj_pend && op <= pr {
+                        obj_pend = false;
+                        sup[n] = (oc, 0x10);
+                        n += 1;
+                        if n == 2 {
+                            break 'busca;
+                        }
                     }
-                }
-                for bg in 0..4 {
-                    if prio[bg] == p && dispcnt & (0x100 << bg) != 0 && wf & (1 << bg) != 0 && fondos[bg][x] != TRANSPARENTE {
-                        sup[n] = (fondos[bg][x], 1 << bg);
+                    let cb = fondos[bg][x];
+                    if cb != TRANSPARENTE && wf & (1 << bg) != 0 {
+                        sup[n] = (cb, 1 << bg);
                         n += 1;
                         if n == 2 {
                             break 'busca;
                         }
                     }
                 }
-            }
-            if n == 1 {
-                sup[1] = (fondo, 0x20);
+                if obj_pend {
+                    sup[n] = (oc, 0x10);
+                }
             }
             let (mut c, capa) = sup[0];
             if wf & 0x20 != 0 && objetivo1 & capa != 0 {
@@ -330,6 +350,7 @@ impl Sistema {
             }
             salida[x] = c;
         }
+        self.perf[6] += _tc.elapsed().as_nanos() as u64;
     }
 
     /// Para cada píxel de la línea: bits 0-3 fondos, 4 objetos, 5 efectos permitidos.
@@ -543,6 +564,7 @@ impl Sistema {
         let lado: i32 = 128 << ((cnt >> 14) & 3);
         let base_car = ((dispcnt >> 24) & 7) * 0x10000 + ((cnt >> 2) & 15) * 0x4000;
         let base_map = ((dispcnt >> 27) & 7) * 0x10000 + ((cnt >> 8) & 31) * 0x800;
+        let (mut ult_clave, mut ult_e) = (-1i32, 0u32);
         for x in 0..ANCHO {
             let (mut px, mut py) = (rx >> 8, ry >> 8);
             rx += pa;
@@ -555,8 +577,13 @@ impl Sistema {
                 py = py.rem_euclid(lado);
             }
             if mapa16 {
-                let d = base_map + (((py / 8) * (lado / 8) + px / 8) * 2) as u32;
-                let e = self.vram_fondo(motor, d) as u32 | (self.vram_fondo(motor, d + 1) as u32) << 8;
+                let clave = (py / 8) * (lado / 8) + px / 8;
+                if clave != ult_clave {
+                    let d = base_map + (clave * 2) as u32;
+                    ult_e = self.vram_fondo(motor, d) as u32 | (self.vram_fondo(motor, d + 1) as u32) << 8;
+                    ult_clave = clave;
+                }
+                let e = ult_e;
                 let (mut cx, mut cy) = ((px & 7) as u32, (py & 7) as u32);
                 if e & 0x400 != 0 {
                     cx = 7 - cx;

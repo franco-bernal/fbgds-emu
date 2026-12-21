@@ -172,6 +172,7 @@ pub fn arrancar(sis: &mut Sistema, c9: &mut Cpu, c7: &mut Cpu, rom: Vec<u8>) -> 
     sis.dtcm_base = 0x027E_0000;
     sis.dtcm_reg = 0x027E_0000 | 0x0A;
     sis.dtcm_activa = true;
+    sis.remapear_mem();
     fijar_pilas(c9, 0x0300_2F7C, 0x0300_3F80, 0x0300_3FC0);
     fijar_pilas(c7, 0x0380_FD80, 0x0380_FF80, 0x0380_FFC0);
     c9.saltar(e9);

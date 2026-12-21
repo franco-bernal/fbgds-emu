@@ -158,7 +158,7 @@ impl Sistema {
         let d3 = u32::from_le_bytes([self.io9[0x60], self.io9[0x61], self.io9[0x62], self.io9[0x63]]);
         let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = std::time::Instant::now();
+        let t0 = crate::Reloj::now();
         self.gx.renderizar(&mem, d3, cc);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -181,6 +181,7 @@ impl Sistema {
         if proc == 0 && (0x240..=0x249).contains(&off) {
             if off == 0x247 {
                 self.wramcnt = v & 3;
+                self.remapear_mem();
             } else {
                 let i = if off == 0x248 { 7 } else if off == 0x249 { 8 } else { off - 0x240 };
                 self.vramcnt[i] = v;
