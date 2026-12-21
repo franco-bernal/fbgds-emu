@@ -145,3 +145,23 @@ pub extern "C" fn ds_fijar_hora(a: u32, mes: u32, d: u32, dow: u32, h: u32, mi: 
         n.sis.rtc.fecha = Some([a % 100, mes, d, dow % 7, h % 24, mi % 60, s % 60]);
     }
 }
+
+/// Memoria de guardado del cartucho (para guardarla de forma permanente en el navegador).
+#[no_mangle]
+pub extern "C" fn ds_guardado_ptr() -> *const u8 {
+    m().map_or(std::ptr::null(), |n| n.sis.guardado.datos.as_ptr())
+}
+#[no_mangle]
+pub extern "C" fn ds_guardado_largo() -> usize {
+    m().map_or(0, |n| n.sis.guardado.datos.len())
+}
+/// Copia una partida guardada antes (`n` bytes en la zona reservada con `ds_reservar`) a la memoria del cartucho.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_guardado_cargar(n: usize) {
+    if let Some(m) = m() {
+        let origen = unsafe { &ENTRADA };
+        let k = n.min(origen.len()).min(m.sis.guardado.datos.len());
+        m.sis.guardado.datos[..k].copy_from_slice(&origen[..k]);
+    }
+}

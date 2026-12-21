@@ -1,5 +1,8 @@
 //! Memoria de guardado del cartucho (AUXSPI): flash serie de 256 KB.
 
+/// Códigos de juego con flash de 512 KB (Pokémon Diamante, Perla, Platino, Oro HeartGold, Plata SoulSilver, Negro/Blanco y 2).
+const CON_FLASH_512K: [&[u8]; 9] = [b"ADA", b"APA", b"CPU", b"IPK", b"IPG", b"IRB", b"IRA", b"IRE", b"IRD"];
+
 pub struct Flash {
     pub datos: Vec<u8>,
     cmd: u8,
@@ -21,7 +24,9 @@ impl Flash {
     /// Mario Kart DS usa flash de 256 KB; para los demás se supone una EEPROM de 64 Kbit (8 KB).
     pub fn para_juego(codigo: &[u8]) -> Self {
         let mut f = Self::nuevo();
-        if !codigo.starts_with(b"AMC") {
+        if CON_FLASH_512K.iter().any(|c| codigo.starts_with(c)) {
+            f.datos = vec![0xFF; 0x8_0000];
+        } else if !codigo.starts_with(b"AMC") {
             f.datos = vec![0xFF; 0x2000];
             f.nd = 2;
             f.eeprom = true;
@@ -42,7 +47,11 @@ impl Flash {
             }
         } else {
             match self.cmd {
-                0x9F => sal = [0x20, 0x40, 0x12][((self.paso - 1) as usize).min(2)],
+                0x9F => {
+                    // identificador del chip: 2 Mbit (256 KB) = 0x12, 4 Mbit (512 KB) = 0x13
+                    let capacidad = if self.datos.len() >= 0x8_0000 { 0x13 } else { 0x12 };
+                    sal = [0x20, 0x40, capacidad][((self.paso - 1) as usize).min(2)]
+                }
                 0x05 => sal = (self.wel as u8) << 1,
                 0x03 | 0x0B | 0x02 | 0x0A | 0xDB | 0xD8 | 0xD7 => {
                     if self.paso <= self.nd {
@@ -99,5 +108,36 @@ impl Flash {
             self.datos[((desde + i) as usize) & m] = 0xFF;
         }
         self.sucio = true;
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn orden(f: &mut Flash, bytes: &[u8]) -> Vec<u8> {
+        let mut r = Vec::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            r.push(f.transferir(b, i + 1 < bytes.len()));
+        }
+        r
+    }
+
+    #[test]
+    fn pokemon_usa_flash_de_512k_y_conserva_lo_escrito() {
+        let mut f = Flash::para_juego(b"ADAS");
+        assert_eq!(f.datos.len(), 0x8_0000);
+        assert_eq!(orden(&mut f, &[0x9F, 0, 0, 0]), vec![0, 0x20, 0x40, 0x13]);
+        orden(&mut f, &[0x06]);
+        orden(&mut f, &[0x0A, 0x07, 0xFF, 0x00, 0x11, 0x22, 0x33]);
+        let r = orden(&mut f, &[0x03, 0x07, 0xFF, 0x00, 0, 0, 0]);
+        assert_eq!(&r[4..], &[0x11, 0x22, 0x33]);
+        assert!(f.sucio);
+    }
+
+    #[test]
+    fn otros_juegos_siguen_con_eeprom_de_8k_y_mario_kart_con_256k() {
+        assert_eq!(Flash::para_juego(b"A2DP").datos.len(), 0x2000);
+        assert_eq!(Flash::para_juego(b"AMCP").datos.len(), 0x4_0000);
     }
 }

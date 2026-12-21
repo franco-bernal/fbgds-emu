@@ -866,11 +866,14 @@ impl Gx {
             let base = (p.tex & 0xFFFF) * 8;
             let nslot = (base >> 17) & 3;
             let slot = mem.slot[nslot as usize];
-            let slot_i = mem.slot[(nslot | 1) as usize];
+            // índices de paleta: siempre en la ranura 1 (mitad baja para la ranura 0, alta para la ranura 2)
+            let slot_i = mem.slot[1];
+            let extra = if nslot & 2 != 0 { 0x1_0000usize } else { 0 };
             let off = (base & 0x1FFFF) as usize;
             let bytes = ((8usize << ((p.tex >> 20) & 7)) * (8usize << ((p.tex >> 23) & 7))) / 4;
-            if slot != u32::MAX && slot_i != u32::MAX && off + bytes <= 0x20000 && slot as usize + 0x20000 <= mem.vram.len() && slot_i as usize + 0x20000 <= mem.vram.len() {
-                Some((&mem.vram[slot as usize + off..slot as usize + off + bytes], &mem.vram[slot_i as usize + off / 2..slot_i as usize + off / 2 + bytes / 2]))
+            if slot != u32::MAX && slot_i != u32::MAX && off + bytes <= 0x20000 && extra + off / 2 + bytes / 2 <= 0x20000 && slot as usize + 0x20000 <= mem.vram.len() && slot_i as usize + 0x20000 <= mem.vram.len() {
+                let i0 = slot_i as usize + extra + off / 2;
+                Some((&mem.vram[slot as usize + off..slot as usize + off + bytes], &mem.vram[i0..i0 + bytes / 2]))
             } else {
                 None
             }
@@ -1159,7 +1162,8 @@ fn muestrear(mem: &MemTex, p: &Poligono, s: f32, t: f32) -> (u32, u32, u32, u32)
             let fila = mem.byte(dir + (v as u32 & 3));
             let c = ((fila >> ((u as u32 & 3) * 2)) & 3) as u32;
             let dentro = dir & 0x1FFFF;
-            let info_dir = (((dir >> 17) & 3) | 1) << 17 | (dentro >> 1);
+            // los índices de paleta viven siempre en la ranura 1: la mitad baja para texeles de la ranura 0 y la alta (0x10000) para la ranura 2
+            let info_dir = (1 << 17) | if (dir >> 17) & 2 != 0 { 0x1_0000 } else { 0 } | (dentro >> 1);
             let info = mem.media(info_dir);
             let modo = info >> 14;
             let pb = p.pal * 16 + (info & 0x3FFF) as u32 * 4;
