@@ -120,3 +120,20 @@ pub extern "C" fn ds_estado(i: u32) -> u32 {
         },
     }
 }
+
+/// Audio: muestras de 16 bits estéreo (izquierda, derecha, …) generadas desde la última vez que se vaciaron.
+#[no_mangle]
+pub extern "C" fn ds_audio_ptr() -> *const i16 {
+    m().map_or(std::ptr::null(), |n| n.sis.audio.salida.as_ptr())
+}
+/// Cuántos valores i16 hay en la cola de audio (dos por muestra).
+#[no_mangle]
+pub extern "C" fn ds_audio_n() -> usize {
+    m().map_or(0, |n| n.sis.audio.salida.len())
+}
+#[no_mangle]
+pub extern "C" fn ds_audio_vaciar() {
+    if let Some(n) = m() {
+        n.sis.audio.salida.clear();
+    }
+}

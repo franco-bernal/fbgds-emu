@@ -228,6 +228,7 @@ impl Nds {
         }
         self.ejecutar_cpus(INSTR9_LINEA - INSTR9_LINEA * 256 / 355, INSTR7_LINEA - INSTR7_LINEA * 256 / 355);
         self.sis.avanzar_timers(CICLOS_BUS_LINEA);
+        self.sis.audio_linea();
         self.sis.vcount = ((v + 1) % LINEAS) as u16;
     }
 

@@ -50,6 +50,7 @@ pub struct Sistema {
     pub rom: Vec<u8>,
     pub io9: Vec<u8>,
     pub io7: Vec<u8>,
+    pub audio: crate::audio::Audio,
     // CP15 (solo ARM9)
     pub cp15_control: u32,
     pub dtcm_base: u32,
@@ -153,6 +154,7 @@ impl Sistema {
             rom: Vec::new(),
             io9: vec![0; 0x2000],
             io7: vec![0; 0x2000],
+            audio: Default::default(),
             cp15_control: 0x0000_0078,
             dtcm_base: 0x027C_0000,
             dtcm_activa: false,
@@ -501,7 +503,7 @@ impl Sistema {
         }
     }
 
-    fn leer_byte7(&mut self, a: u32) -> u8 {
+    pub(crate) fn leer_byte7(&mut self, a: u32) -> u8 {
         if a >> 24 == 2 {
             if let Some(t) = self.traza.as_mut() {
                 *t.entry((1, a & !3, false)).or_insert(0) += 1;

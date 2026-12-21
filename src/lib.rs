@@ -3,6 +3,7 @@
 
 pub mod bus;
 mod backup;
+pub mod audio;
 mod bios;
 mod boot;
 mod cart;
