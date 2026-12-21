@@ -18,6 +18,8 @@ pub struct Rtc {
     out_bit: u8,
     status1: u8,
     status2: u8,
+    /// Fecha y hora que se entrega: año (2 dígitos), mes, día, día de la semana (0 = domingo), hora, minutos, segundos.
+    pub fecha: Option<[u32; 7]>,
 }
 
 fn bcd(v: u32) -> u8 {
@@ -30,8 +32,8 @@ fn invertir(b: u8) -> u8 {
 
 impl Rtc {
     fn preparar_lectura(&mut self) {
-        // Fecha y hora fijas por ahora (sábado 20 de diciembre de 2025, 12:00:00).
-        let (a, m, d, dow, h, mi, s) = (25u32, 12u32, 20u32, 6u32, 12u32, 0u32, 0u32);
+        // Si la página no la fija: sábado 20 de diciembre de 2025, 12:00:00.
+        let [a, m, d, dow, h, mi, s] = self.fecha.unwrap_or([25, 12, 20, 6, 12, 0, 0]);
         self.n_salida = 0;
         match self.reg {
             0 => {
@@ -105,6 +107,16 @@ impl Sistema {
         if !cs && r.cs {
             r.pos = 0;
         }
+        // El dato de salida cambia en el flanco de BAJADA del reloj (el juego lo lee con el reloj en bajo).
+        if cs && !clk && r.clk && r.lectura && r.pos > 0 {
+            let i = (r.pos - 1).min(r.n_salida.saturating_sub(1));
+            r.out_bit = (r.salida[i] >> r.bit_salida) & 1;
+            r.bit_salida += 1;
+            if r.bit_salida == 8 {
+                r.bit_salida = 0;
+                r.pos += 1;
+            }
+        }
         if cs && clk && !r.clk {
             if escribiendo || r.pos == 0 {
                 // el comando siempre entra por el pin de datos
@@ -115,15 +127,6 @@ impl Sistema {
                     r.bits = 0;
                     r.acum = 0;
                     r.byte_completo(b);
-                }
-            } else if r.lectura {
-                let i = (r.pos - 1).min(r.n_salida.saturating_sub(1));
-                let byte = r.salida[i];
-                r.out_bit = (byte >> r.bit_salida) & 1;
-                r.bit_salida += 1;
-                if r.bit_salida == 8 {
-                    r.bit_salida = 0;
-                    r.pos += 1;
                 }
             }
         }

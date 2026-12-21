@@ -137,3 +137,11 @@ pub extern "C" fn ds_audio_vaciar() {
         n.sis.audio.salida.clear();
     }
 }
+
+/// Fija la fecha y hora que lee el juego (año de 2 dígitos, mes, día, día de la semana 0 = domingo, hora, minutos, segundos).
+#[no_mangle]
+pub extern "C" fn ds_fijar_hora(a: u32, mes: u32, d: u32, dow: u32, h: u32, mi: u32, s: u32) {
+    if let Some(n) = m() {
+        n.sis.rtc.fecha = Some([a % 100, mes, d, dow % 7, h % 24, mi % 60, s % 60]);
+    }
+}

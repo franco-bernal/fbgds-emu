@@ -149,6 +149,7 @@ pub struct Gx {
     lista: Vec<Poligono>,
     lista_swap: Vec<Poligono>,
     pub swap_listo: bool,
+    pub caja_ok: bool,
     pub swap_pendiente: bool,
     pub swap_param: u32,
     pub fb: Vec<u32>,
@@ -247,6 +248,7 @@ impl Gx {
             lista: Vec::new(),
             lista_swap: Vec::new(),
             swap_listo: false,
+            caja_ok: false,
             swap_pendiente: false,
             swap_param: 0,
             fb: vec![0; ANCHO * ALTO],
@@ -533,7 +535,41 @@ impl Gx {
                 let y2 = ((p[0] >> 24) & 0xFF) as f32;
                 self.viewport = [x1, y1, x2, y2];
             }
+            0x70 => self.prueba_caja(p),
             _ => {}
+        }
+    }
+
+    pub fn leer_clip(&mut self, i: usize) -> u32 {
+        let m = mult(&self.proy, &self.pos);
+        (m[i & 15] * 4096.0) as i32 as u32
+    }
+    pub fn leer_vec(&self, i: usize) -> u32 {
+        let i = i % 9;
+        (self.vec[(i / 3) * 4 + i % 3] * 4096.0) as i32 as u32
+    }
+
+    fn prueba_caja(&mut self, p: &[u32]) {
+        let c = |v: u32| (v & 0xFFFF) as i16 as f32 / 4096.0;
+        let (x, y, z) = (c(p[0]), c(p[0] >> 16), c(p[1]));
+        let (w, h, d) = (c(p[1] >> 16), c(p[2]), c(p[2] >> 16));
+        let mv = mult(&self.proy, &self.pos);
+        let mut e = [Cv::default(); 8];
+        for i in 0..8 {
+            let v = [x + if i & 1 != 0 { w } else { 0.0 }, y + if i & 2 != 0 { h } else { 0.0 }, z + if i & 4 != 0 { d } else { 0.0 }];
+            e[i] = Cv { x: mv[0] * v[0] + mv[4] * v[1] + mv[8] * v[2] + mv[12], y: mv[1] * v[0] + mv[5] * v[1] + mv[9] * v[2] + mv[13], z: mv[2] * v[0] + mv[6] * v[1] + mv[10] * v[2] + mv[14], w: mv[3] * v[0] + mv[7] * v[1] + mv[11] * v[2] + mv[15], ..Cv::default() };
+        }
+        const CARAS: [[usize; 4]; 6] = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
+        self.caja_ok = false;
+        for cara in CARAS {
+            let mut a: Vec<Cv> = cara.iter().map(|&i| e[i]).collect();
+            a = recortar(&a, |v| v.z + v.w);
+            a = recortar(&a, |v| v.w - v.z);
+            a = recortar(&a, |v| v.x + v.w);
+            a = recortar(&a, |v| v.w - v.x);
+            a = recortar(&a, |v| v.y + v.w);
+            a = recortar(&a, |v| v.w - v.y);
+            if a.len() >= 3 { self.caja_ok = true; return; }
         }
     }
 

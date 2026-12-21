@@ -178,6 +178,7 @@ impl Nds {
             self.sis.vblank_flag = false;
             self.sis.video_inicio_cuadro();
             self.powcnt_cuadro = self.sis.powcnt1;
+            self.sis.gx_vblank(); // escena pendiente de cuadros sin dibujo
             if self.sis.io9[0x603] & 0xC0 != 0 {
                 self.sis.pedir_irq(0, crate::io::IRQ_GEOMETRIA);
             }

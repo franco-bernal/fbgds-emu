@@ -101,7 +101,9 @@ impl Sistema {
             0x1A0 => crudo16(self.io(proc), off) & !0x0080, // AUXSPICNT: la transferencia es instantánea (nunca ocupado)
             0x1A2 => self.aux_dato as u16,
             // GXSTAT (sin motor 3D): cola de comandos vacía y menos de la mitad llena, motor libre
-            0x600 if proc == 0 => 0,
+            0x600 if proc == 0 => (self.gx.caja_ok as u16) << 1,
+            0x640..=0x67E if proc == 0 => (self.gx.leer_clip((off - 0x640) / 4) >> ((off & 2) * 8)) as u16,
+            0x680..=0x6A2 if proc == 0 => (self.gx.leer_vec((off - 0x680) / 4) >> ((off & 2) * 8)) as u16,
             0x602 if proc == 0 => 0x0600 | (crudo16(self.io(proc), 0x602) & 0xC000),
             _ => crudo16(self.io(proc), off),
         }
@@ -139,10 +141,6 @@ impl Sistema {
     fn gx_revisar(&mut self) {
         if self.gx.swap_pendiente {
             self.gx.swap_pendiente = false;
-            if self.sin_dibujo {
-                self.gx.descartar();
-                return;
-            }
             self.gx.tomar_swap();
         }
     }
@@ -153,9 +151,7 @@ impl Sistema {
             return;
         }
         if self.sin_dibujo {
-            let _ = self.gx.sacar_swap();
-            self.gx.descartar();
-            return;
+            return; // queda pendiente para el próximo cuadro que se dibuje
         }
         let guardada = self.gx.sacar_swap();
         let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal };
