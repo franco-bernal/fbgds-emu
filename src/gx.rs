@@ -170,6 +170,9 @@ pub struct Gx {
     luz_ppal: ([f32; 3], u32),
     s: f32,
     t: f32,
+    /// coordenadas de textura como las mandó el juego, antes de transformarlas
+    s_juego: f32,
+    t_juego: f32,
     attr_pend: u32,
     attr: u32,
     tex_param: u32,
@@ -300,6 +303,8 @@ impl Gx {
             luz_ppal: ([0.0; 3], 0),
             s: 0.0,
             t: 0.0,
+            s_juego: 0.0,
+            t_juego: 0.0,
             attr_pend: 0,
             attr: 0,
             tex_param: 0,
@@ -543,15 +548,14 @@ impl Gx {
             0x22 => {
                 let s = (p[0] & 0xFFFF) as i16 as f32 / 16.0;
                 let t = (p[0] >> 16) as i16 as f32 / 16.0;
-                if (self.tex_param >> 30) == 1 {
-                    // transformación por la matriz de texturas
+                (self.s_juego, self.t_juego) = (s, t);
+                (self.s, self.t) = if (self.tex_param >> 30) == 1 {
+                    // (s, t, 1/16, 1/16) × matriz de texturas: el desplazamiento va en dieciseisavos de téxel
                     let m = &self.tex;
-                    self.s = s * m[0] + t * m[4] + m[12] * 16.0;
-                    self.t = s * m[1] + t * m[5] + m[13] * 16.0;
+                    (s * m[0] + t * m[4] + (m[8] + m[12]) / 16.0, s * m[1] + t * m[5] + (m[9] + m[13]) / 16.0)
                 } else {
-                    self.s = s;
-                    self.t = t;
-                }
+                    (s, t)
+                };
             }
             0x23 => {
                 self.vx[0] = (p[0] & 0xFFFF) as i16 as i32;
@@ -711,12 +715,22 @@ impl Gx {
         self.vec = b;
     }
 
+    /// Coordenadas de textura que salen de la normal (reflejos metálicos) o de la posición del vértice (proyecciones).
+    fn textura_desde(&mut self, v: [f32; 3]) {
+        let m = &self.tex;
+        self.s = self.s_juego + (v[0] * m[0] + v[1] * m[4] + v[2] * m[8]) / 16.0;
+        self.t = self.t_juego + (v[0] * m[1] + v[1] * m[5] + v[2] * m[9]) / 16.0;
+    }
+
     fn normal(&mut self, p: u32) {
+        let c = |v: u32| (((v & 0x3FF) << 6) as u16 as i16 >> 6) as f32 / 512.0;
+        let n = [c(p), c(p >> 10), c(p >> 20)];
+        if self.tex_param >> 30 == 2 {
+            self.textura_desde(n);
+        }
         if self.attr_pend & 0xF == 0 {
             return;
         }
-        let c = |v: u32| (((v & 0x3FF) << 6) as u16 as i16 >> 6) as f32 / 512.0;
-        let n = [c(p), c(p >> 10), c(p >> 20)];
         let m = &self.vec;
         let nn = [
             n[0] * m[0] + n[1] * m[4] + n[2] * m[8],
@@ -772,6 +786,9 @@ impl Gx {
             return;
         }
         let v = [self.vx[0] as f32 / 4096.0, self.vx[1] as f32 / 4096.0, self.vx[2] as f32 / 4096.0];
+        if self.tex_param >> 30 == 3 {
+            self.textura_desde(v);
+        }
         if self.clip_sucia {
             self.clip = mult(&self.proy, &self.pos);
             self.clip_sucia = false;
@@ -1725,7 +1742,7 @@ crate::campos!(Sv { x, y, z, iw, r, g, b, s, t, n });
 crate::campos!(Poligono { ini, n, attr, tex, pal });
 crate::campos!(Lista { p, v });
 crate::campos!(Gx {
-    cmds, ncmd, icmd, params, dir_params, dir_cmd, modo, proy, pos, vec, tex, pila_proy, pila_pos, pila_tex, sp, color, nrm, luz_ppal, s, t,
+    cmds, ncmd, icmd, params, dir_params, dir_cmd, modo, proy, pos, vec, tex, pila_proy, pila_pos, pila_tex, sp, color, nrm, luz_ppal, s, t, s_juego, t_juego,
     attr_pend, attr, tex_param, pal_base, viewport, dif, amb, spe, emi, luz_dir, luz_col, brillo, brillo_usa, tipo, en_begin, vx, cola, n_verts,
     lista, lista_swap, swap_listo, caja_ok, swap_pendiente, swap_param, retenida,
 });
