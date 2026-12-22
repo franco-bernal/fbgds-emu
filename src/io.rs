@@ -147,6 +147,9 @@ impl Sistema {
 
     /// Al empezar el VBlank se dibuja la escena que pidió el juego con SWAP_BUFFERS.
     pub fn gx_vblank(&mut self) {
+        if self.gx.esc > 1 && !self.sin_dibujo {
+            self.componer_hd();
+        }
         if !self.gx.swap_listo {
             return;
         }
@@ -159,12 +162,37 @@ impl Sistema {
         let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
         #[cfg(not(target_arch = "wasm32"))]
         let t0 = crate::Reloj::now();
+        self.gx.fijar_regs(&self.io9);
         self.gx.renderizar(&mem, d3, cc);
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.perf[2] += t0.elapsed().as_nanos() as u64;
         }
         self.gx.restaurar_lista(guardada);
+    }
+
+    /// Imagen del motor A a resolución ampliada: la ya compuesta (2D incluido) ampliada sin filtro, y donde la
+    /// capa que se ve es el 3D (el píxel coincide con el 3D nativo) se usa el 3D dibujado en alta definición.
+    fn componer_hd(&mut self) {
+        let e = self.gx.esc;
+        let w = crate::gx::ANCHO * e;
+        if self.hd_a.len() != w * crate::gx::ALTO * e || self.gx.fbh.len() != self.hd_a.len() {
+            return;
+        }
+        for y in 0..crate::gx::ALTO {
+            for x in 0..crate::gx::ANCHO {
+                let c = self.video.a[y * crate::gx::ANCHO + x];
+                let l = self.gx.fb[y * crate::gx::ANCHO + x];
+                let es3d = l != 0 && c == l;
+                for dy in 0..e {
+                    let o = (y * e + dy) * w + x * e;
+                    for dx in 0..e {
+                        let h = if es3d { self.gx.fbh[o + dx] } else { 0 };
+                        self.hd_a[o + dx] = if h != 0 { h } else { c };
+                    }
+                }
+            }
+        }
     }
 
     /// La interrupción de la cola de geometría es de nivel: mientras la cola esté «menos de media» o «vacía»

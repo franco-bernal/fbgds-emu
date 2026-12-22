@@ -164,6 +164,21 @@ pub struct Gx {
     st_sucia: bool,
     st_filas: (usize, usize),
     hay_sombras: bool,
+    /// resolución interna: 1 = nativa (256×192), 2 = alta definición (512×384)
+    pub esc: usize,
+    w: usize,
+    h: usize,
+    pub fbh: Vec<u32>,
+    /// efectos de pantalla: borde/suavizado (id de polígono opaco por píxel), toon y niebla
+    eb: Vec<u8>,
+    ed: Vec<(u32, u32)>,
+    d3: u32,
+    toon: [(f32, f32, f32); 32],
+    borde_col: [u32; 8],
+    niebla_col: (u32, u32, u32, u32),
+    niebla_desp: f32,
+    niebla_tab: [u8; 34],
+    niebla_en: bool,
     cache_pal: Vec<(u32, [u32; 256])>,
     pub cnt: [u64; 8],
     pub modo_prueba: u32,
@@ -273,6 +288,19 @@ impl Gx {
             st_sucia: false,
             st_filas: (ALTO, 0),
             hay_sombras: false,
+            esc: 1,
+            w: ANCHO,
+            h: ALTO,
+            fbh: Vec::new(),
+            eb: vec![0; ANCHO * ALTO],
+            ed: Vec::new(),
+            d3: 0,
+            toon: [(0.0, 0.0, 0.0); 32],
+            borde_col: [0; 8],
+            niebla_col: (0, 0, 0, 0),
+            niebla_desp: 0.0,
+            niebla_tab: [0; 34],
+            niebla_en: false,
             cache_pal: Vec::new(),
             cnt: [0; 8],
             modo_prueba: 0,
@@ -744,14 +772,15 @@ impl Gx {
             return;
         }
         let [x1, y1, x2, y2] = self.viewport;
+        let esc_f = self.esc as f32;
         let mut v = [Sv::default(); 10];
         for (i, c) in a.iter().enumerate().take(10) {
             let iw = 1.0 / c.w;
             let nx = c.x * iw;
             let ny = c.y * iw;
             v[i] = Sv {
-                x: x1 + (nx + 1.0) * 0.5 * (x2 - x1 + 1.0),
-                y: 191.0 - (y1 + (ny + 1.0) * 0.5 * (y2 - y1 + 1.0)),
+                x: (x1 + (nx + 1.0) * 0.5 * (x2 - x1 + 1.0)) * esc_f,
+                y: (191.0 - (y1 + (ny + 1.0) * 0.5 * (y2 - y1 + 1.0))) * esc_f,
                 z: c.z * iw,
                 iw,
                 r: c.r,
@@ -797,7 +826,69 @@ impl Gx {
         self.lista = l;
     }
 
+    /// Cambia la resolución interna del 3D (1 o 2). Con 2 se dibuja a 512×384 y se reduce a 256×192 para el compositor.
+    pub fn fijar_escala(&mut self, e: usize) {
+        let e = e.clamp(1, 3);
+        if e == self.esc {
+            return;
+        }
+        self.esc = e;
+        self.w = ANCHO * e;
+        self.h = ALTO * e;
+        let n = self.w * self.h;
+        self.zb = vec![f32::INFINITY; n];
+        self.st = vec![0; n];
+        self.ib = vec![0; n];
+        self.eb = vec![0; n];
+        self.st_filas = (self.h, 0);
+        self.st_sucia = false;
+        self.fbh = if e > 1 { vec![0; n] } else { Vec::new() };
+    }
+
+    /// Reduce la imagen de alta definición a la resolución nativa (muestra de la esquina de cada bloque).
+    fn reducir(&mut self) {
+        let e = self.esc;
+        let w = self.w;
+        for y in 0..ALTO {
+            let src = &self.fbh[y * e * w..y * e * w + w];
+            let dst = &mut self.fb[y * ANCHO..(y + 1) * ANCHO];
+            for x in 0..ANCHO {
+                dst[x] = src[x * e];
+            }
+        }
+    }
+
+    /// Lee los registros de efectos (borde 0x330, niebla 0x358-0x37F, toon 0x380) antes de dibujar la escena.
+    pub fn fijar_regs(&mut self, io: &[u8]) {
+        let r16 = |o: usize| io[o] as u32 | (io[o + 1] as u32) << 8;
+        let c8 = |c: u32| -> (u32, u32, u32) { let (r, g, b) = (c & 31, (c >> 5) & 31, (c >> 10) & 31); (r << 3 | r >> 2, g << 3 | g >> 2, b << 3 | b >> 2) };
+        for i in 0..8 {
+            let (r, g, b) = c8(r16(0x330 + i * 2));
+            self.borde_col[i] = 0xFF00_0000 | b << 16 | g << 8 | r;
+        }
+        for i in 0..32 {
+            let (r, g, b) = c8(r16(0x380 + i * 2));
+            self.toon[i] = (r as f32, g as f32, b as f32);
+        }
+        let fc = r16(0x358) | r16(0x35A) << 16;
+        let (r, g, b) = c8(fc & 0x7FFF);
+        self.niebla_col = (r, g, b, (fc >> 16) & 31);
+        self.niebla_desp = (r16(0x35C) & 0x7FFF) as f32;
+        let t = |i: usize| (io[0x360 + i.min(31)] & 0x7F) as u8;
+        self.niebla_tab[0] = t(0);
+        for i in 0..32 {
+            self.niebla_tab[i + 1] = t(i);
+        }
+        self.niebla_tab[33] = t(31);
+    }
+
     pub fn renderizar(&mut self, mem: &MemTex, disp3dcnt: u32, clear_color: u32) {
+        self.d3 = disp3dcnt;
+        if self.esc > 1 {
+            std::mem::swap(&mut self.fb, &mut self.fbh);
+        }
+        self.niebla_en = disp3dcnt & 0x80 != 0;
+        let con_bordes = disp3dcnt & 0x30 != 0;
         let alfa_clear = (clear_color >> 16) & 31;
         let fondo = if alfa_clear > 0 {
             let r = (clear_color & 31) as u32;
@@ -807,8 +898,18 @@ impl Gx {
         } else {
             0
         };
+        let mut fondo = fondo;
+        if self.niebla_en && fondo != 0 && clear_color & 0x8000 != 0 && disp3dcnt & 0x40 == 0 {
+            let d = densidad_niebla(&self.niebla_tab, self.niebla_desp, 32767.0, (disp3dcnt >> 8) & 15);
+            let (fr, fg, fb_) = (self.niebla_col.0, self.niebla_col.1, self.niebla_col.2);
+            let mz = |c: u32, f: u32| (c * (128 - d) + f * d) / 128;
+            fondo = 0xFF00_0000 | mz((fondo >> 16) & 255, fb_) << 16 | mz((fondo >> 8) & 255, fg) << 8 | mz(fondo & 255, fr);
+        }
         for p in self.fb.iter_mut() {
             *p = fondo;
+        }
+        if con_bordes {
+            self.eb.iter_mut().for_each(|v| *v = 0);
         }
         for z in self.zb.iter_mut() {
             *z = f32::INFINITY;
@@ -854,6 +955,67 @@ impl Gx {
         }
         self.lista.clear();
         let _ = &lista;
+        if con_bordes {
+            self.pasada_bordes(disp3dcnt & 0x20 != 0, disp3dcnt & 0x10 != 0);
+        }
+        if self.esc > 1 {
+            std::mem::swap(&mut self.fb, &mut self.fbh);
+            self.reducir();
+        }
+    }
+
+    /// Marca de bordes (color por grupo de polígono) y suavizado de bordes (mezcla con el vecino de detrás).
+    fn pasada_bordes(&mut self, marcar: bool, suavizar: bool) {
+        self.ed.clear();
+        let (w, h) = (self.w, self.h);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let e = self.eb[i];
+                if e & 0x80 == 0 {
+                    continue;
+                }
+                let id = e & 63;
+                let mut vecino: Option<usize> = None;
+                let vs = [
+                    if x > 0 { Some(i - 1) } else { None },
+                    if x + 1 < w { Some(i + 1) } else { None },
+                    if y > 0 { Some(i - w) } else { None },
+                    if y + 1 < h { Some(i + w) } else { None },
+                ];
+                for n in vs.into_iter().flatten() {
+                    let ne = self.eb[n];
+                    let distinto = ne & 0x80 == 0 || ne & 63 != id;
+                    if distinto && self.zb[i] <= self.zb[n] {
+                        vecino = Some(n);
+                        break;
+                    }
+                }
+                let Some(n) = vecino else { continue };
+                let orig = self.fb[i];
+                let nuevo = if marcar {
+                    let ec = self.borde_col[(id >> 3) as usize];
+                    if suavizar {
+                        let m = |a: u32, b: u32| (a + b) / 2;
+                        0xFF00_0000 | m((orig >> 16) & 255, (ec >> 16) & 255) << 16 | m((orig >> 8) & 255, (ec >> 8) & 255) << 8 | m(orig & 255, ec & 255)
+                    } else {
+                        ec
+                    }
+                } else {
+                    let vc = self.fb[n];
+                    if vc == 0 {
+                        continue; // detrás hay otra capa: no hay con qué mezclar
+                    }
+                    let m = |a: u32, b: u32| (a + b) / 2;
+                    0xFF00_0000 | m((orig >> 16) & 255, (vc >> 16) & 255) << 16 | m((orig >> 8) & 255, (vc >> 8) & 255) << 8 | m(orig & 255, vc & 255)
+                };
+                self.ed.push((i as u32, nuevo));
+            }
+        }
+        for k in 0..self.ed.len() {
+            let (i, c) = self.ed[k];
+            self.fb[i as usize] = c;
+        }
     }
 
     /// Pone a cero la plantilla de sombras, solo en las filas que se tocaron.
@@ -863,9 +1025,9 @@ impl Gx {
         }
         let (a, b) = self.st_filas;
         if a <= b {
-            self.st[a * ANCHO..(b + 1) * ANCHO].iter_mut().for_each(|v| *v = 0);
+            self.st[a * self.w..(b + 1) * self.w].iter_mut().for_each(|v| *v = 0);
         }
-        self.st_filas = (ALTO, 0);
+        self.st_filas = (self.h, 0);
         self.st_sucia = false;
     }
 
@@ -917,9 +1079,9 @@ impl Gx {
             return;
         }
         let xmin = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
-        let xmax = a.x.max(b.x).max(c.x).ceil().min(255.0) as i32;
+        let xmax = a.x.max(b.x).max(c.x).ceil().min(self.w as f32 - 1.0) as i32;
         let ymin = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
-        let ymax = a.y.max(b.y).max(c.y).ceil().min(191.0) as i32;
+        let ymax = a.y.max(b.y).max(c.y).ceil().min(self.h as f32 - 1.0) as i32;
         let alfa_poly = ((p.attr >> 16) & 31) as f32 / 31.0;
         let modo = (p.attr >> 4) & 3;
         let tfmt = (p.tex >> 26) & 7;
@@ -929,6 +1091,16 @@ impl Gx {
         let es_mascara = modo == 3 && id_poli == 0;
         let es_sombra = modo == 3 && id_poli != 0;
         let guarda_id = self.hay_sombras;
+        let wv = self.w;
+        let con_bordes = self.d3 & 0x30 != 0;
+        let toon = modo == 2;
+        let realce = self.d3 & 2 != 0;
+        let niebla = self.niebla_en && p.attr & 0x8000 != 0 && self.d3 & 0x40 == 0;
+        let desp_niebla = (self.d3 >> 8) & 15;
+        let toon_tab = self.toon;
+        let nb_tab = self.niebla_tab;
+        let nb_desp = self.niebla_desp;
+        let nb_col = self.niebla_col;
         let escribe_z = !translucido || p.attr & 0x800 != 0;
         let inv = 1.0 / area;
         let rapida = if usa_tex { self.preparar_tex(p, mem) } else { None };
@@ -1032,11 +1204,12 @@ impl Gx {
                 continue;
             }
             if nopix { continue; }
-            let fila = y as usize * ANCHO;
-            let zb_f = &mut self.zb[fila..fila + ANCHO];
-            let fb_f = &mut self.fb[fila..fila + ANCHO];
-            let st_f = &mut self.st[fila..fila + ANCHO];
-            let ib_f = &mut self.ib[fila..fila + ANCHO];
+            let fila = y as usize * wv;
+            let zb_f = &mut self.zb[fila..fila + wv];
+            let fb_f = &mut self.fb[fila..fila + wv];
+            let st_f = &mut self.st[fila..fila + wv];
+            let ib_f = &mut self.ib[fila..fila + wv];
+            let eb_f = &mut self.eb[fila..fila + wv];
             for x in xi..=xf {
                 let px = x as f32 + 0.5;
                 let w0 = a0 + b0 * px;
@@ -1082,6 +1255,20 @@ impl Gx {
                 let (q0, q1, q2) = (w0 * k, w1 * k, w2 * k);
                 let (mut r, mut g, mut bl) = if color_cte { (crc, cgc, cbc) } else { (q0 * ar + q1 * br + q2 * cr, q0 * ag + q1 * bg + q2 * cg, q0 * ab_ + q1 * bb_ + q2 * cb_) };
                 let mut alfa = alfa_poly;
+                let mut suma = (0.0f32, 0.0f32, 0.0f32);
+                if toon {
+                    let ti = ((r * (31.0 / 255.0)) as usize).min(31);
+                    let tc = toon_tab[ti];
+                    if realce {
+                        g = r;
+                        bl = r;
+                        suma = tc;
+                    } else {
+                        r = tc.0;
+                        g = tc.1;
+                        bl = tc.2;
+                    }
+                }
                 if usa_tex {
                     let s = q0 * as_ + q1 * bs_ + q2 * cs_;
                     let t = q0 * at_ + q1 * bt_ + q2 * ct_;
@@ -1161,7 +1348,15 @@ impl Gx {
                     }
                 }
                 let conv = |v: f32| -> u32 { if v >= 255.0 { 255 } else if v > 0.0 { unsafe { v.to_int_unchecked::<i32>() as u32 } } else { 0 } };
-                let (r, g, bl) = (conv(r), conv(g), conv(bl));
+                let (mut r, mut g, mut bl) = (conv(r + suma.0), conv(g + suma.1), conv(bl + suma.2));
+                if niebla {
+                    let d15 = ((z + 1.0) * 0.5 * 32767.0).clamp(0.0, 32767.0);
+                    let d = densidad_niebla(&nb_tab, nb_desp, d15, desp_niebla);
+                    let (fr, fg, fb_) = (nb_col.0, nb_col.1, nb_col.2);
+                    r = (r * (128 - d) + fr * d) / 128;
+                    g = (g * (128 - d) + fg * d) / 128;
+                    bl = (bl * (128 - d) + fb_ * d) / 128;
+                }
                 let dst = fb_f[i];
                 let out = if alfa < 0.99 && dst != 0 {
                     let mez = |s: u32, d: u32| (s as f32 * alfa + d as f32 * (1.0 - alfa)) as u32;
@@ -1173,12 +1368,33 @@ impl Gx {
                 if guarda_id {
                     ib_f[i] = id_poli;
                 }
+                if con_bordes && alfa >= 0.99 {
+                    eb_f[i] = 0x80 | id_poli;
+                }
                 if escribe_z {
                     zb_f[i] = z;
                 }
             }
         }
     }
+}
+
+/// Densidad de niebla (0..128) para una profundidad de 15 bits.
+#[inline]
+fn densidad_niebla(tab: &[u8; 34], desp: f32, d15: f32, desplaza: u32) -> u32 {
+    if d15 < desp {
+        return tab[0] as u32;
+    }
+    let paso = (0x400u32 >> desplaza.min(10)).max(1) as f32;
+    let pos = (d15 - desp) / paso;
+    if pos >= 32.0 {
+        let t = tab[33] as u32;
+        return if t >= 127 { 128 } else { t };
+    }
+    let i = pos as usize;
+    let fr = pos - i as f32;
+    let d = (tab[i] as f32 * (1.0 - fr) + tab[i + 1] as f32 * fr) as u32;
+    if d >= 127 { 128 } else { d }
 }
 
 fn m43(p: &[u32]) -> Mat {

@@ -255,6 +255,9 @@ impl Nds {
     pub fn toque(&mut self, x: Option<(u16, u16)>) {
         self.sis.tactil = x;
     }
+    pub fn a_arriba(&self) -> bool {
+        self.powcnt_cuadro & 0x8000 != 0
+    }
     pub fn imagen_superior(&self) -> &[u32] {
         self.pantalla(true)
     }

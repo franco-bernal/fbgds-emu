@@ -92,6 +92,25 @@ pub extern "C" fn ds_imagen_arriba() -> *const u8 {
 pub extern "C" fn ds_imagen_abajo() -> *const u8 {
     m().map(|n| n.imagen_inferior().as_ptr() as *const u8).unwrap_or(std::ptr::null())
 }
+/// Resolución interna del 3D: 1 = nativa, 2 = alta definición (512×384).
+#[no_mangle]
+pub extern "C" fn ds_hd(e: u32) {
+    if let Some(n) = m() {
+        let e = (e as usize).clamp(1, 2);
+        n.sis.gx.fijar_escala(e);
+        n.sis.hd_a = if e > 1 { vec![0; 256 * 192 * e * e] } else { Vec::new() };
+    }
+}
+/// Imagen en alta definición del motor A (o nulo si no está activa).
+#[no_mangle]
+pub extern "C" fn ds_hd_imagen() -> *const u8 {
+    m().map(|n| if n.sis.hd_a.is_empty() { std::ptr::null() } else { n.sis.hd_a.as_ptr() as *const u8 }).unwrap_or(std::ptr::null())
+}
+/// 1 si el motor A es la pantalla de arriba.
+#[no_mangle]
+pub extern "C" fn ds_hd_arriba() -> u32 {
+    m().map(|n| n.a_arriba() as u32).unwrap_or(1)
+}
 #[no_mangle]
 pub extern "C" fn ds_ancho() -> u32 {
     256
