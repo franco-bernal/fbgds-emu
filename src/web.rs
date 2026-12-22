@@ -171,6 +171,68 @@ pub extern "C" fn ds_gpu_texturas_listas() {
 pub extern "C" fn ds_a_arriba() -> u32 {
     m().map(|n| n.a_arriba() as u32).unwrap_or(1)
 }
+// --- Generador de código (jit.rs). Entre cuadro y cuadro, el navegador pregunta `ds_jit_tabla()`; si no es 0: agranda la tabla hasta
+//     ahí si hace falta, llama a `ds_jit_armar()`, instancia los bytes de `ds_jit_modulo()` con { e: exports } y avisa con `ds_jit_listo()`.
+/// Lo enciende o lo apaga (0). `libre` = largo actual de la tabla de funciones: desde ahí se agregan las nuevas.
+#[no_mangle]
+pub extern "C" fn ds_jit(on: u32, libre: u32) {
+    if let Some(n) = m() {
+        n.sis.jit_activar(on != 0, libre);
+    }
+}
+#[no_mangle]
+pub extern "C" fn ds_jit_tabla() -> u32 {
+    m().map(|n| n.sis.jit.pide_tabla()).unwrap_or(0)
+}
+/// Arma el módulo con las traducciones pendientes. Devuelve su largo en bytes.
+#[no_mangle]
+pub extern "C" fn ds_jit_armar() -> u32 {
+    m().map(|n| {
+        n.sis.jit_armar();
+        n.sis.jit.modulo.len() as u32
+    })
+    .unwrap_or(0)
+}
+#[no_mangle]
+pub extern "C" fn ds_jit_modulo() -> *const u8 {
+    m().map(|n| n.sis.jit.modulo.as_ptr()).unwrap_or(std::ptr::null())
+}
+/// El módulo ya está instanciado: sus trazas entran en uso.
+#[no_mangle]
+pub extern "C" fn ds_jit_listo() {
+    if let Some(n) = m() {
+        n.sis.jit_listo();
+    }
+}
+/// Pausa (1) o retoma (0) el uso de lo traducido, sin descartarlo.
+#[no_mangle]
+pub extern "C" fn ds_jit_pausa(si: u32) {
+    if let Some(n) = m() {
+        n.sis.jit.en_pausa = si != 0;
+    }
+}
+/// Trazas en uso desde que se encendió.
+#[no_mangle]
+pub extern "C" fn ds_jit_hechas() -> u32 {
+    m().map(|n| n.sis.jit.hechas).unwrap_or(0)
+}
+/// Resumen del estado completo (procesadores, memorias, imagen): dos motores en el mismo punto dan el mismo número.
+#[no_mangle]
+pub extern "C" fn ds_huella(que: u32) -> u32 {
+    m().map(|n| {
+        let mezclar = |d: &[u8]| d.chunks(4).fold(0x811C_9DC5u32, |h, b| b.iter().fold(h, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193)));
+        let regs = |c: &crate::Cpu| c.r.iter().chain([&c.cpsr]).fold(0u32, |h, &x| (h.rotate_left(5) ^ x).wrapping_mul(0x9E37_79B1));
+        match que {
+            0 => regs(&n.c9),
+            1 => regs(&n.c7),
+            2 => mezclar(&n.sis.ram),
+            3 => mezclar(&n.sis.vram),
+            4 => mezclar(&n.sis.wram) ^ mezclar(&n.sis.wram7).rotate_left(1) ^ mezclar(&n.sis.itcm).rotate_left(2) ^ mezclar(&n.sis.dtcm).rotate_left(3),
+            _ => n.sis.video.a.iter().chain(&n.sis.video.b).fold(0u32, |h, &x| (h ^ x).wrapping_mul(0x0100_0193)),
+        }
+    })
+    .unwrap_or(0)
+}
 #[no_mangle]
 pub extern "C" fn ds_ancho() -> u32 {
     256

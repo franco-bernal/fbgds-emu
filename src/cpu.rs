@@ -184,17 +184,19 @@ impl Cpu {
         self.saltado = true;
     }
 
-    /// Ejecuta una instrucción. El despacho es por tabla: una sola decisión y cada acción ya sabe sus bits fijos.
+    /// Ejecuta una instrucción y dice si fue un salto. El despacho es por tabla: una sola decisión y cada acción ya sabe sus bits fijos.
     #[inline(always)]
-    pub fn ejecutar<B: Bus>(&mut self, b: &mut B) {
+    pub fn ejecutar<B: Bus>(&mut self, b: &mut B) -> bool {
         if self.cpsr & 0x20 != 0 {
             let pc = self.r[15].wrapping_sub(4);
             let op = b.codigo16(pc) as u32;
             let acciones = &Tablas::<B>::THUMB;
             acciones[(op >> 8) as usize & 255](self, b, op);
-            if !std::mem::take(&mut self.saltado) {
+            let salto = std::mem::take(&mut self.saltado);
+            if !salto {
                 self.r[15] = self.r[15].wrapping_add(2);
             }
+            salto
         } else {
             let pc = self.r[15].wrapping_sub(8);
             let op = b.codigo32(pc);
@@ -207,9 +209,11 @@ impl Cpu {
             } else if cond == 15 && self.v5 {
                 self.arm_incondicional(op);
             }
-            if !std::mem::take(&mut self.saltado) {
+            let salto = std::mem::take(&mut self.saltado);
+            if !salto {
                 self.r[15] = self.r[15].wrapping_add(4);
             }
+            salto
         }
     }
 
@@ -496,9 +500,6 @@ impl Cpu {
                 vm = vm.wrapping_add(extra);
             }
             let cant = if por_registro { self.r[((op >> 8) & 0xF) as usize] & 0xFF } else { (op >> 7) & 0x1F };
-            if por_registro {
-                self.ciclos_paso += 1;
-            }
             self.desplazar(tipo, vm, cant, por_registro)
         };
         let mut a = self.r[rn];
@@ -588,7 +589,6 @@ impl Cpu {
         if op & 0x0010_0000 != 0 {
             self.poner_nz(r);
         }
-        self.ciclos_paso += 3;
     }
 
     fn arm_multiplicar_largo(&mut self, op: u32) {
@@ -612,7 +612,6 @@ impl Cpu {
             self.poner_flag(N, r >> 63 != 0);
             self.poner_flag(Z, r == 0);
         }
-        self.ciclos_paso += 4;
     }
 
     fn arm_intercambio<B: Bus>(&mut self, b: &mut B, op: u32) {
@@ -725,7 +724,6 @@ impl Cpu {
             } else {
                 self.r[rd] = v;
             }
-            self.ciclos_paso += 1;
         } else {
             let mut v = self.r[rd];
             if rd == 15 {
@@ -830,7 +828,6 @@ impl Cpu {
                 res = v;
                 self.poner_nz(res);
                 self.poner_flag(C, c);
-                self.ciclos_paso += 1;
             }
             5 => res = self.sumar_con(a, b, cin, true),
             6 => res = self.restar_con(a, b, cin, true),
@@ -854,7 +851,6 @@ impl Cpu {
             13 => {
                 res = a.wrapping_mul(b);
                 self.poner_nz(res);
-                self.ciclos_paso += 3;
             }
             14 => {
                 res = a & !b;

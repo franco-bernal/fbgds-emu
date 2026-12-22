@@ -11,6 +11,7 @@ mod cpu;
 pub mod gx;
 pub mod malla;
 mod io;
+pub mod jit;
 mod rtc;
 pub mod sistema;
 mod video;
@@ -35,7 +36,6 @@ pub struct Cpu {
     /// Dentro de una espera IntrWait/VBlankIntrWait (las repeticiones no vuelven a descartar la bandera).
     pub esperando: bool,
     pub detenido: bool,
-    pub ciclos_paso: u32,
     pub v5: bool,
     pub base_vectores: u32,
     /// Instrucciones que el procesador debe «esperar» (la llamada WaitByLoop de la BIOS consume tiempo real).
@@ -56,7 +56,6 @@ impl Cpu {
             atras: false,
             esperando: false,
             detenido: false,
-            ciclos_paso: 0,
             v5,
             base_vectores,
             pausa: 0,

@@ -32,7 +32,7 @@ pub struct Dma {
 }
 
 /// Páginas de 16 KB de las tablas de acceso rápido (cubren los primeros 64 MB del mapa).
-const PAGINAS: usize = 0x1000;
+pub const PAGINAS: usize = 0x1000;
 
 pub struct Sistema {
     pub ram: Vec<u8>,
@@ -138,10 +138,13 @@ pub struct Sistema {
     pub video: crate::video::Video,
     /// Tablas de páginas de 4 KB (0x00000000..0x03FFFFFF): puntero al inicio de la página o 0.
     pub pag9: Vec<usize>,
+    /// igual, para escribir: las páginas con código traducido quedan en 0 y pasan por `escribir_codigo`
+    pub pag9e: Vec<usize>,
     pub pag7l: Vec<usize>,
     pub pag7e: Vec<usize>,
     /// página de código en uso de cada procesador: (número de página, dirección en memoria)
     codigo: [(u32, usize); 2],
+    pub jit: crate::jit::Jit,
 }
 
 impl Sistema {
@@ -234,9 +237,11 @@ impl Sistema {
             spi_valor: 0,
             video: crate::video::Video::nuevo(),
             pag9: vec![0; PAGINAS],
+            pag9e: vec![0; PAGINAS],
             pag7l: vec![0; PAGINAS],
             pag7e: vec![0; PAGINAS],
             codigo: [(u32::MAX, 0); 2],
+            jit: crate::jit::Jit::nuevo(),
         }
     }
 
@@ -254,9 +259,11 @@ impl Sistema {
             let p9 = pagina(|a| dir(self.plano9(a)), a);
             let p7 = pagina(|a| dir(self.plano7(a)), a);
             self.pag9[p] = p9;
+            self.pag9e[p] = p9;
             self.pag7l[p] = p7;
             self.pag7e[p] = if a < 0x4000 { 0 } else { p7 }; // la BIOS no se escribe
         }
+        self.jit_remapear();
     }
 
     pub fn pedir_irq(&mut self, proc: usize, bit: u32) {
@@ -638,10 +645,16 @@ macro_rules! accesos_lentos {
             }
             #[inline(never)]
             fn escribir8_lento(&mut self, a: u32, v: u8) {
+                if a >> 26 == 0 && self.0.jit.codigo_en[$proc][(a >> 14) as usize] != 0 {
+                    return self.0.escribir_codigo($proc, a, &[v]);
+                }
                 self.0.$escribir(a, v)
             }
             #[inline(never)]
             fn escribir16_lento(&mut self, a: u32, v: u16) {
+                if a >> 26 == 0 && self.0.jit.codigo_en[$proc][(a >> 14) as usize] != 0 {
+                    return self.0.escribir_codigo($proc, a, &v.to_le_bytes());
+                }
                 if a >> 24 == 4 {
                     return self.0.io_escribir16($proc, a, v);
                 }
@@ -650,6 +663,9 @@ macro_rules! accesos_lentos {
             }
             #[inline(never)]
             fn escribir32_lento(&mut self, a: u32, v: u32) {
+                if a >> 26 == 0 && self.0.jit.codigo_en[$proc][(a >> 14) as usize] != 0 {
+                    return self.0.escribir_codigo($proc, a, &v.to_le_bytes());
+                }
                 if a >> 24 == 4 {
                     return self.0.io_escribir32($proc, a, v);
                 }
@@ -702,7 +718,7 @@ cambiar_pagina!(Bus7, 1, pag7l);
 
 impl Bus for Bus9<'_> {
     leer_codigo!(0);
-    accesos!(pag9, pag9);
+    accesos!(pag9, pag9e);
     fn swi(&mut self, cpu: &mut crate::Cpu, n: u8) -> bool {
         let dir = self.0.dtcm_base.wrapping_add(0x3FF8);
         crate::bios::llamar(self, cpu, n, true, dir, 0)

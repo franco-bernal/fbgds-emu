@@ -15,6 +15,7 @@ Motor de Nintendo DS escrito desde cero en Rust, sin dependencias, pensado para 
 |---|---|
 | `cpu.rs` | Intérprete ARM y THUMB. Despacho por tabla: una sola decisión por instrucción, con las variantes resueltas al compilar |
 | `nds.rs` | La consola: turnos de los procesadores, línea a línea |
+| `jit.rs` | Generador de código: traduce a WebAssembly los tramos que el juego más repite, mientras corre |
 | `sistema.rs`, `bus.rs` | Memorias, bancos de VRAM y accesos por tabla de páginas |
 | `io.rs`, `cart.rs`, `backup.rs`, `rtc.rs` | Registros, DMA, cartucho, guardado y reloj |
 | `video.rs` | Motores 2D |
@@ -26,11 +27,15 @@ Motor de Nintendo DS escrito desde cero en Rust, sin dependencias, pensado para 
 Con la GPU activa (`ds_gpu`), el motor entrega la geometría, las texturas y qué parte de la pantalla es 3D, y no dibuja ese 3D: lo hace el navegador a
 la resolución de la pantalla. Si el juego captura la imagen, ese cuadro se dibuja completo por software.
 
+El generador de código (`ds_jit`) da exactamente el mismo resultado que el intérprete, instrucción por instrucción. Arma módulos de
+WebAssembly con los tramos más usados y el navegador los compila; si el juego sobrescribe su propio código, esa traducción se descarta.
+
 ## Compilar y probar
 
 ```bash
 cargo test
 cargo build --release --target wasm32-unknown-unknown
+node tests/paralelo.mjs juego.nds     # intérprete y generador de código en paralelo, comparando todo
 ```
 
 No incluye juegos ni BIOS.

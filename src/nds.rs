@@ -1,5 +1,6 @@
 //! La consola completa: dos procesadores, memorias y un planificador por líneas de pantalla.
 
+use crate::jit::Buscada;
 use crate::sistema::{Bus7, Bus9, Sistema};
 use crate::video::{ALTO, ANCHO};
 use crate::Cpu;
@@ -8,6 +9,30 @@ pub const LINEAS: u32 = 263;
 const INSTR9_LINEA: u32 = 2130;
 const INSTR7_LINEA: u32 = 1065;
 const CICLOS_BUS_LINEA: u32 = 2130;
+
+/// Estado al completar una vuelta de un bucle corto, para reconocer las esperas.
+struct Vuelta {
+    r: [u32; 16],
+    cpsr: u32,
+    escr: u64,
+}
+
+impl Vuelta {
+    /// ¿La vuelta que acaba de terminar dejó todo como la anterior? De paso anota esta.
+    /// Casi nunca es así: se mira primero lo que más cambia, y registro por registro.
+    #[inline(always)]
+    fn repetida(&mut self, c: &Cpu, escr: u64) -> bool {
+        if self.escr == escr && self.cpsr == c.cpsr && (0..16).all(|i| self.r[i] == c.r[i]) {
+            return true;
+        }
+        self.escr = escr;
+        self.cpsr = c.cpsr;
+        for i in 0..16 {
+            self.r[i] = c.r[i];
+        }
+        false
+    }
+}
 
 pub struct Nds {
     pub sis: Sistema,
@@ -47,8 +72,11 @@ impl Nds {
     /// - Bucle de espera: si una vuelta completa deja registros y memoria idénticos, las vueltas que
     ///   quedan de este turno también (los demás agentes solo actúan entre turnos), así que se omiten.
     fn correr<const P: usize>(sis: &mut Sistema, c: &mut Cpu, n: u32) {
-        let mut esp: ([u32; 16], u32, u64) = ([0; 16], 0, u64::MAX);
+        let mut previa = Vuelta { r: [0; 16], cpsr: 0, escr: u64::MAX };
         let mut i = 0;
+        // con el generador de código, al llegar a un tramo por un salto se busca si ya está traducido
+        let traduce = cfg!(target_arch = "wasm32") && sis.jit.activo && !sis.jit.en_pausa;
+        let mut inicio = traduce;
         while i < n {
             // casi nunca hay nada pendiente: una sola comprobación para los tres casos
             if (c.pausa != 0) | c.detenido | (sis.ie[P] & sis.iff[P] != 0) {
@@ -64,30 +92,39 @@ impl Nds {
                 c.detenido = false;
                 if sis.ime[P] & 1 != 0 && c.cpsr & 0x80 == 0 {
                     c.excepcion_irq();
+                    inicio = traduce;
                 }
             }
-            Self::instruccion::<P>(sis, c);
+            let mut hechas = 0;
+            let mut marcada = false;
+            if inicio {
+                let thumb = c.cpsr & 0x20 != 0;
+                match sis.jit.buscar(P, c.r[15].wrapping_sub(if thumb { 3 } else { 8 })) {
+                    Buscada::Correr { fun, max } if max <= n - i => hechas = crate::jit::correr(fun, sis, c, n - i),
+                    b => marcada = matches!(b, Buscada::Interpretar),
+                }
+            }
+            if hechas == 0 {
+                inicio = Self::instruccion::<P>(sis, c) & traduce | marcada;
+                hechas = 1;
+            }
+            i += hechas;
             if P == 1 && sis.halt7 {
                 sis.halt7 = false;
                 c.detenido = true;
             }
-            i += 1;
-            if std::mem::take(&mut c.atras) {
-                let s = (c.r, c.cpsr, sis.escr);
-                if s == esp {
-                    break;
-                }
-                esp = s;
+            if std::mem::take(&mut c.atras) && previa.repetida(c, sis.escr) {
+                break;
             }
         }
     }
 
     #[inline(always)]
-    fn instruccion<const P: usize>(sis: &mut Sistema, c: &mut Cpu) {
+    fn instruccion<const P: usize>(sis: &mut Sistema, c: &mut Cpu) -> bool {
         if P == 0 {
-            c.ejecutar(&mut Bus9(sis));
+            c.ejecutar(&mut Bus9(sis))
         } else {
-            c.ejecutar(&mut Bus7(sis));
+            c.ejecutar(&mut Bus7(sis))
         }
     }
 
@@ -156,6 +193,7 @@ impl Nds {
         for _ in 0..LINEAS {
             self.linea();
         }
+        self.sis.jit.fin_de_cuadro();
     }
 
     pub fn teclas(&mut self, mascara_activa: u16) {
