@@ -207,6 +207,8 @@ pub struct Gx {
     regs_retenidos: (u32, u32),
     pub swap_pendiente: bool,
     pub swap_param: u32,
+    /// la escena en espera (o ya dibujada) compara profundidades por w en vez de z
+    por_w: bool,
     pub fb: Vec<u32>,
     zb: Vec<f32>,
     /// plantilla de sombras y número de polígono de cada píxel (solo si la escena tiene sombras)
@@ -334,6 +336,7 @@ impl Gx {
             regs_retenidos: (0, 0),
             swap_pendiente: false,
             swap_param: 0,
+            por_w: false,
             fb: vec![0; ANCHO * ALTO],
             zb: vec![f32::INFINITY; ANCHO * ALTO],
             st: vec![0; ANCHO * ALTO],
@@ -903,6 +906,17 @@ impl Gx {
         // se intercambian para reutilizar la memoria ya reservada
         std::mem::swap(&mut self.lista_swap, &mut self.lista);
         self.lista.vaciar();
+        // El juego elige con qué se compara la profundidad: z o w (la distancia real). Con w se guarda 1 - 2·wmín/w, que ordena
+        // igual que w y además es lineal en pantalla, así el resto del dibujo no distingue un caso del otro.
+        self.por_w = self.swap_param & 2 != 0;
+        if self.por_w {
+            let cerca = self.lista_swap.v.iter().fold(0.0f32, |m, v| if v.iw.is_finite() { m.max(v.iw) } else { m });
+            if cerca > 0.0 {
+                for v in &mut self.lista_swap.v {
+                    v.z = 1.0 - 2.0 * v.iw / cerca;
+                }
+            }
+        }
         self.swap_listo = true;
     }
 
@@ -1100,7 +1114,8 @@ impl Gx {
             fondo = 0xFF00_0000 | mz((fondo >> 16) & 255, fb_) << 16 | mz((fondo >> 8) & 255, fg) << 8 | mz(fondo & 255, fr);
         }
         if self.malla.activa {
-            let mut info = vec![0u32; 86];
+            let mut info = vec![0u32; 87];
+            info[86] = self.por_w as u32;
             info[2] = fondo;
             info[3] = disp3dcnt;
             info[5] = self.niebla_col.0 | self.niebla_col.1 << 8 | self.niebla_col.2 << 16;
@@ -1324,6 +1339,7 @@ impl Gx {
         let nb_tab = self.niebla_tab;
         let nb_desp = self.niebla_desp;
         let nb_col = self.niebla_col;
+        let por_w = self.por_w;
         let escribe_z = !translucido || p.attr & 0x800 != 0;
         let inv = 1.0 / area;
         let rapida = if usa_tex { self.preparar_tex(p, mem) } else { None };
@@ -1565,7 +1581,8 @@ impl Gx {
                 let conv = |v: f32| -> u32 { if v >= 255.0 { 255 } else if v > 0.0 { unsafe { v.to_int_unchecked::<i32>() as u32 } } else { 0 } };
                 let (mut r, mut g, mut bl) = (conv(r + suma.0), conv(g + suma.1), conv(bl + suma.2));
                 if niebla {
-                    let d15 = ((z + 1.0) * 0.5 * 32767.0).clamp(0.0, 32767.0);
+                    // profundidad de 15 bits: z de -1 a 1, o w con 3 bits de fracción
+                    let d15 = if por_w { k * 8.0 } else { (z + 1.0) * 0.5 * 32767.0 }.clamp(0.0, 32767.0);
                     let d = densidad_niebla(&nb_tab, nb_desp, d15, desp_niebla);
                     let (fr, fg, fb_) = (nb_col.0, nb_col.1, nb_col.2);
                     r = (r * (128 - d) + fr * d) / 128;
@@ -1744,5 +1761,5 @@ crate::campos!(Lista { p, v });
 crate::campos!(Gx {
     cmds, ncmd, icmd, params, dir_params, dir_cmd, modo, proy, pos, vec, tex, pila_proy, pila_pos, pila_tex, sp, color, nrm, luz_ppal, s, t, s_juego, t_juego,
     attr_pend, attr, tex_param, pal_base, viewport, dif, amb, spe, emi, luz_dir, luz_col, brillo, brillo_usa, tipo, en_begin, vx, cola, n_verts,
-    lista, lista_swap, swap_listo, caja_ok, swap_pendiente, swap_param, retenida,
+    lista, lista_swap, swap_listo, caja_ok, swap_pendiente, swap_param, por_w, retenida,
 });

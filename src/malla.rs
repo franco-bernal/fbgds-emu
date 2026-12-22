@@ -21,7 +21,7 @@ pub struct Escena {
     pub lotes: Vec<u32>,
     /// 0 vértices, 1 lotes, 2 fondo, 3 DISP3DCNT, 4 primera textura vigente, 5 color de niebla, 6 inicio de niebla (f32),
     /// 7 número de escena, 8-15 bordes, 16-47 toon, 48-81 tabla de niebla,
-    /// 82-84 dirección de la luz principal (f32), 85 su color
+    /// 82-84 dirección de la luz principal (f32), 85 su color, 86 si la profundidad es w
     pub info: Vec<u32>,
 }
 
