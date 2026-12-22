@@ -30,6 +30,54 @@ fn bgr555(c: u16) -> u32 {
 }
 
 const TRANSPARENTE: u32 = 0;
+const CAPA_OBJ: u8 = 0x10;
+const CAPA_FONDO: u8 = 0x20;
+
+/// Las dos capas visibles más altas de cada píxel de la línea: color y bit de capa (0-3 fondos, 4 objetos, 5 color de fondo).
+struct Pila {
+    color: [u32; ANCHO],
+    color2: [u32; ANCHO],
+    capa: [u8; ANCHO],
+    capa2: [u8; ANCHO],
+}
+
+impl Pila {
+    fn nueva(fondo: u32) -> Pila {
+        Pila { color: [fondo; ANCHO], color2: [fondo; ANCHO], capa: [CAPA_FONDO; ANCHO], capa2: [CAPA_FONDO; ANCHO] }
+    }
+
+    /// Pone una capa encima, donde no es transparente y la ventana la deja ver.
+    fn poner(&mut self, linea: &[u32; ANCHO], bit: u8, ventanas: Option<&[u8; ANCHO]>) {
+        for x in 0..ANCHO {
+            if linea[x] != TRANSPARENTE && ventanas.map_or(true, |v| v[x] & bit != 0) {
+                self.apilar(x, linea[x], bit);
+            }
+        }
+    }
+
+    fn poner_objetos(&mut self, o: &Objetos, prioridad: u8, ventanas: Option<&[u8; ANCHO]>) {
+        for x in 0..ANCHO {
+            if o.prioridad[x] == prioridad && o.color[x] != TRANSPARENTE && ventanas.map_or(true, |v| v[x] & CAPA_OBJ != 0) {
+                self.apilar(x, o.color[x], CAPA_OBJ);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn apilar(&mut self, x: usize, color: u32, bit: u8) {
+        self.color2[x] = self.color[x];
+        self.capa2[x] = self.capa[x];
+        self.color[x] = color;
+        self.capa[x] = bit;
+    }
+}
+
+/// Objetos de la línea: en cada píxel queda solo el que va más adelante. `usadas` tiene un bit por prioridad presente.
+struct Objetos {
+    color: [u32; ANCHO],
+    prioridad: [u8; ANCHO],
+    usadas: u8,
+}
 
 impl Sistema {
     fn reg16(&self, motor: usize, off: usize) -> u16 {
@@ -249,136 +297,69 @@ impl Sistema {
                 _ => 0,
             };
             match tipo {
-                0 => { let _t = crate::Reloj::now(); self.linea_texto(motor, bg, y, dispcnt, &mut fondos[bg]); self.perf[3] += _t.elapsed().as_nanos() as u64; },
-                1 => { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, false); self.perf[4] += _t.elapsed().as_nanos() as u64; },
+                0 => self.linea_texto(motor, bg, y, dispcnt, &mut fondos[bg]),
+                1 => self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, false),
                 2 => {
                     let cnt = self.reg16(motor, 0x08 + bg * 2);
                     if cnt & 0x80 != 0 {
-                        { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false); self.perf[4] += _t.elapsed().as_nanos() as u64; }
+                        self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false);
                     } else {
-                        { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, true); self.perf[4] += _t.elapsed().as_nanos() as u64; }
+                        self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], false, true);
                     }
                 }
-                _ => { let _t = crate::Reloj::now(); self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false); self.perf[4] += _t.elapsed().as_nanos() as u64; },
+                _ => self.linea_afin(motor, bg, y, dispcnt, &mut fondos[bg], true, false),
             }
         }
-        let mut objetos = [(TRANSPARENTE, 4u8); ANCHO];
+        // Se apilan las capas de atrás hacia adelante, guardando las dos de más arriba (la segunda, para las transparencias).
+        // De menor a mayor prioridad; a igual prioridad el objeto queda sobre los fondos y el fondo 0 sobre el 3.
+        let mut objetos = Objetos { color: [TRANSPARENTE; ANCHO], prioridad: [4; ANCHO], usadas: 0 };
         if dispcnt & 0x1000 != 0 {
-            { let _t = crate::Reloj::now(); self.linea_objetos(motor, y, dispcnt, &mut objetos); self.perf[5] += _t.elapsed().as_nanos() as u64; }
+            self.linea_objetos(motor, y, dispcnt, &mut objetos);
         }
-        let _tc = crate::Reloj::now();
-        let fondo = self.paleta(motor, false, 0);
-        let bldcnt = self.reg16(motor, 0x50) as u32;
-        let modo_efecto = (bldcnt >> 6) & 3;
-        let hay_ventanas = dispcnt & 0xE000 != 0;
-        if modo_efecto == 0 && !hay_ventanas {
-            for p in salida.iter_mut() {
-                *p = fondo;
-            }
-            // de menor a mayor prioridad; a igual prioridad el objeto queda sobre los fondos y el fondo 0 sobre el 3
-            for p in (0..4u8).rev() {
-                for bg in (0..4).rev() {
-                    if prio[bg] == p && dispcnt & (0x100 << bg) != 0 {
-                        let f = &fondos[bg];
-                        for x in 0..ANCHO {
-                            if f[x] != TRANSPARENTE {
-                                salida[x] = f[x];
-                            }
-                        }
-                    }
-                }
-                if dispcnt & 0x1000 != 0 {
-                    for x in 0..ANCHO {
-                        if objetos[x].0 != TRANSPARENTE && objetos[x].1 == p {
-                            salida[x] = objetos[x].0;
-                        }
-                    }
-                }
-            }
-            if con_peso {
-                for x in 0..ANCHO {
-                    if fondos[0][x] != TRANSPARENTE && salida[x] == fondos[0][x] {
-                        peso[x] = 16;
-                    }
-                }
-            }
-            self.perf[6] += _tc.elapsed().as_nanos() as u64;
-            return;
-        }
-        self.perf[9] += 1;
-
-        // Camino completo: ventanas y efectos de mezcla (BLDCNT/BLDALPHA/BLDY).
-        let mascara_ventana = self.mascara_ventanas(motor, y, dispcnt);
-        let alfa = self.reg16(motor, 0x52) as u32;
-        let eva = (alfa & 0x1F).min(16);
-        let evb = ((alfa >> 8) & 0x1F).min(16);
-        let evy = (self.reg16(motor, 0x54) as u32 & 0x1F).min(16);
-        let objetivo1 = bldcnt & 0x3F;
-        let objetivo2 = (bldcnt >> 8) & 0x3F;
-        // fondos visibles ordenados por prioridad (y por número a igual prioridad)
-        let mut orden: [(usize, u8); 4] = [(0, 0); 4];
-        let mut nord = 0;
-        for p in 0..4u8 {
-            for bg in 0..4 {
+        let ventanas = if dispcnt & 0xE000 != 0 { Some(self.mascara_ventanas(motor, y, dispcnt)) } else { None };
+        let mut pila = Pila::nueva(self.paleta(motor, false, 0));
+        for p in (0..4u8).rev() {
+            for bg in (0..4).rev() {
                 if prio[bg] == p && dispcnt & (0x100 << bg) != 0 {
-                    orden[nord] = (bg, p);
-                    nord += 1;
+                    pila.poner(&fondos[bg], 1 << bg, ventanas.as_ref());
+                }
+            }
+            if objetos.usadas & (1 << p) != 0 {
+                pila.poner_objetos(&objetos, p, ventanas.as_ref());
+            }
+        }
+
+        // efectos de mezcla (BLDCNT, BLDALPHA, BLDY)
+        let bldcnt = self.reg16(motor, 0x50) as u32;
+        let (objetivo1, objetivo2) = ((bldcnt & 0x3F) as u8, ((bldcnt >> 8) & 0x3F) as u8);
+        let alfa = self.reg16(motor, 0x52) as u32;
+        let (eva, evb) = ((alfa & 0x1F).min(16), ((alfa >> 8) & 0x1F).min(16));
+        let evy = (self.reg16(motor, 0x54) as u32 & 0x1F).min(16);
+        let efecto = (bldcnt >> 6) & 3;
+        if con_peso {
+            for x in 0..ANCHO {
+                peso[x] = if pila.capa[x] == 1 { 16 } else { 0 };
+            }
+        }
+        if efecto != 0 && objetivo1 != 0 {
+            for x in 0..ANCHO {
+                if objetivo1 & pila.capa[x] == 0 || ventanas.as_ref().is_some_and(|v| v[x] & 0x20 == 0) {
+                    continue;
+                }
+                if efecto == 1 {
+                    if objetivo2 & pila.capa2[x] != 0 {
+                        pila.color[x] = mezcla_alfa(pila.color[x], pila.color2[x], eva, evb);
+                        if con_peso {
+                            peso[x] = if pila.capa[x] == 1 { eva } else if pila.capa2[x] == 1 { evb } else { 0 } as u8;
+                        }
+                    }
+                } else {
+                    pila.color[x] = mezclar_brillo(pila.color[x], evy, efecto == 2);
+                    peso[x] = (peso[x] as u32 * (16 - evy) / 16) as u8;
                 }
             }
         }
-        let orden = &orden[..nord];
-        let hay_obj = dispcnt & 0x1000 != 0;
-        for x in 0..ANCHO {
-            let wf = mascara_ventana[x] as u32;
-            let (oc, op) = objetos[x];
-            let mut obj_pend = hay_obj && wf & 0x10 != 0 && oc != TRANSPARENTE;
-            // las dos capas visibles más altas: (color, bit de capa)
-            let mut sup: [(u32, u32); 2] = [(fondo, 0x20), (fondo, 0x20)];
-            let mut n = 0;
-            'busca: {
-                for &(bg, pr) in orden {
-                    if obj_pend && op <= pr {
-                        obj_pend = false;
-                        sup[n] = (oc, 0x10);
-                        n += 1;
-                        if n == 2 {
-                            break 'busca;
-                        }
-                    }
-                    let cb = fondos[bg][x];
-                    if cb != TRANSPARENTE && wf & (1 << bg) != 0 {
-                        sup[n] = (cb, 1 << bg);
-                        n += 1;
-                        if n == 2 {
-                            break 'busca;
-                        }
-                    }
-                }
-                if obj_pend {
-                    sup[n] = (oc, 0x10);
-                }
-            }
-            let (mut c, capa) = sup[0];
-            let mut p3 = if capa == 1 { 16 } else { 0 };
-            if wf & 0x20 != 0 && objetivo1 & capa != 0 {
-                match modo_efecto {
-                    1 if objetivo2 & sup[1].1 != 0 => {
-                        c = mezcla_alfa(c, sup[1].0, eva, evb);
-                        p3 = if capa == 1 { eva } else if sup[1].1 == 1 { evb } else { 0 };
-                    }
-                    2 | 3 => {
-                        c = mezclar_brillo(c, evy, modo_efecto == 2);
-                        p3 = p3 * (16 - evy) / 16;
-                    }
-                    _ => {}
-                }
-            }
-            if con_peso {
-                peso[x] = p3 as u8;
-            }
-            salida[x] = c;
-        }
-        self.perf[6] += _tc.elapsed().as_nanos() as u64;
+        *salida = pila.color;
     }
 
     /// Para cada píxel de la línea: bits 0-3 fondos, 4 objetos, 5 efectos permitidos.
@@ -592,7 +573,13 @@ impl Sistema {
         let lado: i32 = 128 << ((cnt >> 14) & 3);
         let base_car = ((dispcnt >> 24) & 7) * 0x10000 + ((cnt >> 2) & 15) * 0x4000;
         let base_map = ((dispcnt >> 27) & 7) * 0x10000 + ((cnt >> 8) & 31) * 0x800;
-        let (mut ult_clave, mut ult_e) = (-1i32, 0u32);
+        // Los píxeles seguidos suelen caer en la misma fila de la misma baldosa: se busca una vez y se reutiliza.
+        let paletas_ext = mapa16 && dispcnt & 0x4000_0000 != 0;
+        let banco_ext = self.ext_bg[motor][bg & 3];
+        if paletas_ext && banco_ext == u32::MAX {
+            return; // sin paleta asignada el fondo no se ve
+        }
+        let (mut ultima, mut fila, mut voltear, mut colores) = (-1i32, None, 0usize, &self.vram[..0]);
         for x in 0..ANCHO {
             let (mut px, mut py) = (rx >> 8, ry >> 8);
             rx += pa;
@@ -601,45 +588,45 @@ impl Sistema {
                 if !envolver {
                     continue;
                 }
-                px = px.rem_euclid(lado);
-                py = py.rem_euclid(lado);
+                px &= lado - 1;
+                py &= lado - 1;
             }
-            if mapa16 {
-                let clave = (py / 8) * (lado / 8) + px / 8;
-                if clave != ult_clave {
-                    let d = base_map + (clave * 2) as u32;
-                    ult_e = self.vram_fondo(motor, d) as u32 | (self.vram_fondo(motor, d + 1) as u32) << 8;
-                    ult_clave = clave;
-                }
-                let e = ult_e;
-                let (mut cx, mut cy) = ((px & 7) as u32, (py & 7) as u32);
-                if e & 0x400 != 0 {
-                    cx = 7 - cx;
-                }
-                if e & 0x800 != 0 {
-                    cy = 7 - cy;
-                }
-                let c = self.vram_fondo(motor, base_car + (e & 0x3FF) * 64 + cy * 8 + cx) as usize;
-                if c != 0 {
-                    if dispcnt & 0x4000_0000 != 0 {
-                        if let Some(col) = self.paleta_ext_fondo(motor, bg, (e >> 12) as usize, c) {
-                            linea[x] = col;
-                        }
-                    } else {
-                        linea[x] = self.paleta(motor, false, c);
+            let clave = py * (lado / 8) + px / 8;
+            if clave != ultima {
+                ultima = clave;
+                let celda = ((py / 8) * (lado / 8) + px / 8) as u32;
+                let mut cy = (py & 7) as u32;
+                let tile = if mapa16 {
+                    let d = base_map + celda * 2;
+                    let e = self.vram_fondo(motor, d) as u32 | (self.vram_fondo(motor, d + 1) as u32) << 8;
+                    voltear = if e & 0x400 != 0 { 7 } else { 0 };
+                    if e & 0x800 != 0 {
+                        cy = 7 - cy;
                     }
-                }
+                    if paletas_ext {
+                        let o = banco_ext as usize + (e >> 12) as usize * 512;
+                        colores = &self.vram[o..o + 512];
+                    }
+                    e & 0x3FF
+                } else {
+                    self.vram_fondo(motor, base_map + celda) as u32
+                };
+                fila = self.trozo_fondo(motor, base_car + tile * 64 + cy * 8);
+            }
+            let Some(f) = fila else { continue };
+            let c = f[(px & 7) as usize ^ voltear] as usize;
+            if c == 0 {
                 continue;
             }
-            let tile = self.vram_fondo(motor, base_map + ((py / 8) * (lado / 8) + px / 8) as u32) as u32;
-            let c = self.vram_fondo(motor, base_car + tile * 64 + ((py & 7) * 8 + (px & 7)) as u32) as usize;
-            if c != 0 {
-                linea[x] = self.paleta(motor, false, c);
-            }
+            linea[x] = if paletas_ext {
+                bgr555(colores[c * 2] as u16 | (colores[c * 2 + 1] as u16) << 8)
+            } else {
+                self.paleta(motor, false, c)
+            };
         }
     }
 
-    fn linea_objetos(&self, motor: usize, y: usize, dispcnt: u32, linea: &mut [(u32, u8); ANCHO]) {
+    fn linea_objetos(&self, motor: usize, y: usize, dispcnt: u32, linea: &mut Objetos) {
         const TAMANOS: [[(i32, i32); 4]; 3] = [
             [(8, 8), (16, 16), (32, 32), (64, 64)],
             [(16, 8), (32, 8), (32, 16), (64, 32)],
@@ -695,13 +682,13 @@ impl Sistema {
             } else {
                 (0x100, 0, 0, 0x100)
             };
-            for sx in 0..caja_w {
-                let px = ox + sx;
-                if !(0..ANCHO as i32).contains(&px) {
-                    continue;
-                }
+            linea.usadas |= 1 << prioridad;
+            let bytes_fila = if color256 { 8 } else { 4 };
+            // fila de 8 píxeles de la baldosa en uso, para no buscarla en cada píxel
+            let (mut ultima, mut fila) = (-1i32, None);
+            for sx in (-ox).max(0)..caja_w.min(ANCHO as i32 - ox) {
                 // coordenadas dentro de la imagen del objeto
-                let (mut tx, mut ty);
+                let (tx, ty);
                 if rotacion {
                     let cx = sx - caja_w / 2;
                     let cy = dy - caja_h / 2;
@@ -711,66 +698,69 @@ impl Sistema {
                         continue;
                     }
                 } else {
-                    tx = sx;
-                    ty = dy;
-                    if hflip {
-                        tx = w - 1 - tx;
-                    }
-                    if vflip {
-                        ty = h - 1 - ty;
-                    }
+                    tx = if hflip { w - 1 - sx } else { sx };
+                    ty = if vflip { h - 1 - dy } else { dy };
                 }
-                let (bx, by) = ((tx / 8) as u32, (ty / 8) as u32);
-                let numero = if mapeo_1d {
-                    tile * (limite / 32) * 0 + 0 // reemplazado más abajo
-                } else {
-                    0
-                };
-                let _ = numero;
-                let c = if modo == 3 {
+                let color = if modo == 3 {
                     // objeto de mapa de bits: color directo de 16 bits, bit 15 = opaco
                     let (base, paso) = if dispcnt & 0x40 != 0 {
-                        ((tile << (7 + ((dispcnt >> 22) & 1))) as u32, (w * 2) as u32)
+                        (tile << (7 + ((dispcnt >> 22) & 1)), (w * 2) as u32)
                     } else if dispcnt & 0x20 != 0 {
-                        (((tile & 0x1F) * 0x10 + (tile & 0x3E0) * 0x80) as u32, 512u32)
+                        ((tile & 0x1F) * 0x10 + (tile & 0x3E0) * 0x80, 512)
                     } else {
-                        (((tile & 0xF) * 0x10 + (tile & 0x3F0) * 0x80) as u32, 256u32)
+                        ((tile & 0xF) * 0x10 + (tile & 0x3F0) * 0x80, 256)
                     };
                     let dir = base + ty as u32 * paso + tx as u32 * 2;
                     let c16 = self.vram_objeto(motor, dir) as u16 | (self.vram_objeto(motor, dir + 1) as u16) << 8;
                     if c16 & 0x8000 == 0 { None } else { Some(bgr555(c16)) }
-                } else if color256 {
-                    let dir = if mapeo_1d {
-                        tile * limite + (by * (w as u32 / 8) + bx) * 64
-                    } else {
-                        (tile & !1) * 32 + by * 1024 + bx * 64
-                    };
-                    let c = self.vram_objeto(motor, dir + ((ty & 7) * 8 + (tx & 7)) as u32) as usize;
-                    if c == 0 {
-                        None
-                    } else if dispcnt & 0x8000_0000 != 0 {
-                        self.paleta_ext_objeto(motor, paleta_idx, c)
-                    } else {
-                        Some(self.paleta(motor, true, c))
-                    }
                 } else {
-                    let dir = if mapeo_1d {
-                        tile * limite + (by * (w as u32 / 8) + bx) * 32
+                    let clave = ty * 8 + tx / 8;
+                    if clave != ultima {
+                        ultima = clave;
+                        let (bx, by) = ((tx / 8) as u32, (ty / 8) as u32);
+                        let tam = bytes_fila * 8;
+                        let base = if mapeo_1d {
+                            tile * limite + (by * (w as u32 / 8) + bx) * tam
+                        } else {
+                            (if color256 { tile & !1 } else { tile }) * 32 + by * 1024 + bx * tam
+                        };
+                        fila = self.trozo_objeto(motor, base + (ty as u32 & 7) * bytes_fila);
+                    }
+                    let Some(f) = fila else { continue };
+                    let k = (tx & 7) as usize;
+                    if color256 {
+                        match f[k] as usize {
+                            0 => None,
+                            c if dispcnt & 0x8000_0000 != 0 => self.paleta_ext_objeto(motor, paleta_idx, c),
+                            c => Some(self.paleta(motor, true, c)),
+                        }
                     } else {
-                        tile * 32 + by * 1024 + bx * 32
-                    };
-                    let b = self.vram_objeto(motor, dir + ((ty & 7) * 4 + (tx & 7) / 2) as u32);
-                    let c = if tx & 1 != 0 { b >> 4 } else { b & 15 } as usize;
-                    if c == 0 { None } else { Some(self.paleta(motor, true, paleta_idx * 16 + c)) }
+                        match (f[k / 2] >> ((k & 1) * 4)) as usize & 15 {
+                            0 => None,
+                            c => Some(self.paleta(motor, true, paleta_idx * 16 + c)),
+                        }
+                    }
                 };
-                if let Some(col) = c {
-                    let actual = linea[px as usize];
-                    if actual.0 == TRANSPARENTE || prioridad <= actual.1 {
-                        linea[px as usize] = (col, prioridad);
+                let x = (ox + sx) as usize;
+                if let Some(c) = color {
+                    if linea.color[x] == TRANSPARENTE || prioridad <= linea.prioridad[x] {
+                        linea.color[x] = c;
+                        linea.prioridad[x] = prioridad;
                     }
                 }
             }
         }
+    }
+
+    /// Trozo de VRAM de objetos desde `off` hasta el final de su página de 16 KB.
+    #[inline]
+    fn trozo_objeto(&self, motor: usize, off: u32) -> Option<&[u8]> {
+        let base = if motor == 0 { self.pag_obj_a[((off >> 14) & 15) as usize] } else { self.pag_obj_b[((off >> 14) & 7) as usize] };
+        if base == u32::MAX {
+            return None;
+        }
+        let o = (off & 0x3FFF) as usize;
+        Some(&self.vram[base as usize + o..base as usize + 0x4000])
     }
 }
 

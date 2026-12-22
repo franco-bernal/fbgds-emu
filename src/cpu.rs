@@ -184,28 +184,30 @@ impl Cpu {
         self.saltado = true;
     }
 
+    /// Ejecuta una instrucción. El despacho es por tabla: una sola decisión y cada acción ya sabe sus bits fijos.
+    #[inline(always)]
     pub fn ejecutar<B: Bus>(&mut self, b: &mut B) {
-        self.saltado = false;
-        self.atras = false;
         if self.cpsr & 0x20 != 0 {
             let pc = self.r[15].wrapping_sub(4);
-            let op = b.leer16(pc) as u32;
-            self.thumb(b, op);
-            if !self.saltado {
+            let op = b.codigo16(pc) as u32;
+            let acciones = &Tablas::<B>::THUMB;
+            acciones[(op >> 8) as usize & 255](self, b, op);
+            if !std::mem::take(&mut self.saltado) {
                 self.r[15] = self.r[15].wrapping_add(2);
             }
         } else {
             let pc = self.r[15].wrapping_sub(8);
-            let op = b.leer32(pc);
+            let op = b.codigo32(pc);
             let cond = op >> 28;
-            if cond == 15 {
-                if self.v5 {
-                    self.arm_incondicional(op);
-                }
-            } else if cond == 14 || self.condicion(cond) {
-                self.arm(b, op);
+            if cond == 14 || self.condicion(cond) {
+                // 0-511: grupo 000 (bits 20-24 y 4-7); 512 en adelante: el resto (bits 20-27)
+                let i = if op & 0x0E00_0000 == 0 { (op >> 16 & 0x1F0) | (op >> 4 & 15) } else { 512 + (op >> 20 & 255) };
+                let acciones = &Tablas::<B>::ARM;
+                acciones[i as usize & 1023](self, b, op);
+            } else if cond == 15 && self.v5 {
+                self.arm_incondicional(op);
             }
-            if !self.saltado {
+            if !std::mem::take(&mut self.saltado) {
                 self.r[15] = self.r[15].wrapping_add(4);
             }
         }
@@ -442,360 +444,37 @@ impl Cpu {
         false
     }
 
-    fn arm<B: Bus>(&mut self, b: &mut B, op: u32) {
+    /// Instrucciones ARM poco frecuentes, las que la tabla no resuelve sola: estado, BX, multiplicaciones, intercambio, SWI y ARMv5.
+    fn arm_especial<B: Bus>(&mut self, b: &mut B, op: u32) {
         match (op >> 25) & 7 {
             0 => {
                 if self.v5 && op & 0x0190_0000 == 0x0100_0000 && self.arm_v5(b, op) {
                     return;
                 }
                 if op & 0x0FFF_FFF0 == 0x012F_FF10 {
-                    // BX
-                    let d = self.r[(op & 0xF) as usize];
-                    if d & 1 != 0 {
-                        self.cpsr |= 0x20;
-                    } else {
-                        self.cpsr &= !0x20;
-                    }
-                    self.saltar(d);
-                } else if op & 0x90 == 0x90 {
-                    if op & 0x60 == 0 {
-                        if op & 0x0FC0_00F0 == 0x0000_0090 {
-                            self.arm_multiplicar(op);
-                        } else if op & 0x0F80_00F0 == 0x0080_0090 {
-                            self.arm_multiplicar_largo(op);
-                        } else if op & 0x0FB0_0FF0 == 0x0100_0090 {
-                            self.arm_intercambio(b, op);
-                        }
-                    } else {
-                        self.arm_media_palabra(b, op);
-                    }
-                } else {
-                    self.arm_datos(op, false);
+                    self.saltar_cambiando(self.r[(op & 0xF) as usize]); // BX
+                } else if op & 0x90 != 0x90 {
+                    self.arm_estado(op, false);
+                } else if op & 0x60 != 0 {
+                    self.arm_media_palabra(b, op);
+                } else if op & 0x0FC0_00F0 == 0x0000_0090 {
+                    self.arm_multiplicar(op);
+                } else if op & 0x0F80_00F0 == 0x0080_0090 {
+                    self.arm_multiplicar_largo(op);
+                } else if op & 0x0FB0_0FF0 == 0x0100_0090 {
+                    self.arm_intercambio(b, op);
                 }
-            }
-            1 => self.arm_datos(op, true),
-            2 | 3 => {
-                if op & 0x0200_0010 == 0x0200_0010 {
-                    return; // instrucción no definida
-                }
-                self.arm_transferencia(b, op);
-            }
-            4 => self.arm_bloque(b, op),
-            5 => {
-                let mut off = ((op & 0x00FF_FFFF) << 8) as i32 >> 6;
-                if op & 0x0100_0000 != 0 {
-                    self.r[14] = self.r[15].wrapping_sub(4);
-                }
-                off = off.wrapping_add(self.r[15] as i32);
-                self.saltar(off as u32);
             }
             7 if op & 0x0100_0000 != 0 => self.swi(b, ((op >> 16) & 0xFF) as u8),
-            7 => {
-                if self.v5 {
-                    self.arm_v5(b, op);
-                }
+            7 if self.v5 => {
+                self.arm_v5(b, op);
             }
             _ => {}
         }
     }
 
-    fn arm_datos(&mut self, op: u32, inmediato: bool) {
-        let modo = if inmediato { 0 } else { 1 + ((op >> 5) & 3) + ((op >> 4) & 1) * 4 };
-        match ((op >> 20) & 0x1F) | modo << 5 {
-            0 => self.arm_datos_g(op, 0, false, true, false, 0),
-            1 => self.arm_datos_g(op, 0, true, true, false, 0),
-            2 => self.arm_datos_g(op, 1, false, true, false, 0),
-            3 => self.arm_datos_g(op, 1, true, true, false, 0),
-            4 => self.arm_datos_g(op, 2, false, true, false, 0),
-            5 => self.arm_datos_g(op, 2, true, true, false, 0),
-            6 => self.arm_datos_g(op, 3, false, true, false, 0),
-            7 => self.arm_datos_g(op, 3, true, true, false, 0),
-            8 => self.arm_datos_g(op, 4, false, true, false, 0),
-            9 => self.arm_datos_g(op, 4, true, true, false, 0),
-            10 => self.arm_datos_g(op, 5, false, true, false, 0),
-            11 => self.arm_datos_g(op, 5, true, true, false, 0),
-            12 => self.arm_datos_g(op, 6, false, true, false, 0),
-            13 => self.arm_datos_g(op, 6, true, true, false, 0),
-            14 => self.arm_datos_g(op, 7, false, true, false, 0),
-            15 => self.arm_datos_g(op, 7, true, true, false, 0),
-            16 => self.arm_datos_g(op, 8, false, true, false, 0),
-            17 => self.arm_datos_g(op, 8, true, true, false, 0),
-            18 => self.arm_datos_g(op, 9, false, true, false, 0),
-            19 => self.arm_datos_g(op, 9, true, true, false, 0),
-            20 => self.arm_datos_g(op, 10, false, true, false, 0),
-            21 => self.arm_datos_g(op, 10, true, true, false, 0),
-            22 => self.arm_datos_g(op, 11, false, true, false, 0),
-            23 => self.arm_datos_g(op, 11, true, true, false, 0),
-            24 => self.arm_datos_g(op, 12, false, true, false, 0),
-            25 => self.arm_datos_g(op, 12, true, true, false, 0),
-            26 => self.arm_datos_g(op, 13, false, true, false, 0),
-            27 => self.arm_datos_g(op, 13, true, true, false, 0),
-            28 => self.arm_datos_g(op, 14, false, true, false, 0),
-            29 => self.arm_datos_g(op, 14, true, true, false, 0),
-            30 => self.arm_datos_g(op, 15, false, true, false, 0),
-            31 => self.arm_datos_g(op, 15, true, true, false, 0),
-            32 => self.arm_datos_g(op, 0, false, false, false, 0),
-            33 => self.arm_datos_g(op, 0, true, false, false, 0),
-            34 => self.arm_datos_g(op, 1, false, false, false, 0),
-            35 => self.arm_datos_g(op, 1, true, false, false, 0),
-            36 => self.arm_datos_g(op, 2, false, false, false, 0),
-            37 => self.arm_datos_g(op, 2, true, false, false, 0),
-            38 => self.arm_datos_g(op, 3, false, false, false, 0),
-            39 => self.arm_datos_g(op, 3, true, false, false, 0),
-            40 => self.arm_datos_g(op, 4, false, false, false, 0),
-            41 => self.arm_datos_g(op, 4, true, false, false, 0),
-            42 => self.arm_datos_g(op, 5, false, false, false, 0),
-            43 => self.arm_datos_g(op, 5, true, false, false, 0),
-            44 => self.arm_datos_g(op, 6, false, false, false, 0),
-            45 => self.arm_datos_g(op, 6, true, false, false, 0),
-            46 => self.arm_datos_g(op, 7, false, false, false, 0),
-            47 => self.arm_datos_g(op, 7, true, false, false, 0),
-            48 => self.arm_datos_g(op, 8, false, false, false, 0),
-            49 => self.arm_datos_g(op, 8, true, false, false, 0),
-            50 => self.arm_datos_g(op, 9, false, false, false, 0),
-            51 => self.arm_datos_g(op, 9, true, false, false, 0),
-            52 => self.arm_datos_g(op, 10, false, false, false, 0),
-            53 => self.arm_datos_g(op, 10, true, false, false, 0),
-            54 => self.arm_datos_g(op, 11, false, false, false, 0),
-            55 => self.arm_datos_g(op, 11, true, false, false, 0),
-            56 => self.arm_datos_g(op, 12, false, false, false, 0),
-            57 => self.arm_datos_g(op, 12, true, false, false, 0),
-            58 => self.arm_datos_g(op, 13, false, false, false, 0),
-            59 => self.arm_datos_g(op, 13, true, false, false, 0),
-            60 => self.arm_datos_g(op, 14, false, false, false, 0),
-            61 => self.arm_datos_g(op, 14, true, false, false, 0),
-            62 => self.arm_datos_g(op, 15, false, false, false, 0),
-            63 => self.arm_datos_g(op, 15, true, false, false, 0),
-            64 => self.arm_datos_g(op, 0, false, false, false, 1),
-            65 => self.arm_datos_g(op, 0, true, false, false, 1),
-            66 => self.arm_datos_g(op, 1, false, false, false, 1),
-            67 => self.arm_datos_g(op, 1, true, false, false, 1),
-            68 => self.arm_datos_g(op, 2, false, false, false, 1),
-            69 => self.arm_datos_g(op, 2, true, false, false, 1),
-            70 => self.arm_datos_g(op, 3, false, false, false, 1),
-            71 => self.arm_datos_g(op, 3, true, false, false, 1),
-            72 => self.arm_datos_g(op, 4, false, false, false, 1),
-            73 => self.arm_datos_g(op, 4, true, false, false, 1),
-            74 => self.arm_datos_g(op, 5, false, false, false, 1),
-            75 => self.arm_datos_g(op, 5, true, false, false, 1),
-            76 => self.arm_datos_g(op, 6, false, false, false, 1),
-            77 => self.arm_datos_g(op, 6, true, false, false, 1),
-            78 => self.arm_datos_g(op, 7, false, false, false, 1),
-            79 => self.arm_datos_g(op, 7, true, false, false, 1),
-            80 => self.arm_datos_g(op, 8, false, false, false, 1),
-            81 => self.arm_datos_g(op, 8, true, false, false, 1),
-            82 => self.arm_datos_g(op, 9, false, false, false, 1),
-            83 => self.arm_datos_g(op, 9, true, false, false, 1),
-            84 => self.arm_datos_g(op, 10, false, false, false, 1),
-            85 => self.arm_datos_g(op, 10, true, false, false, 1),
-            86 => self.arm_datos_g(op, 11, false, false, false, 1),
-            87 => self.arm_datos_g(op, 11, true, false, false, 1),
-            88 => self.arm_datos_g(op, 12, false, false, false, 1),
-            89 => self.arm_datos_g(op, 12, true, false, false, 1),
-            90 => self.arm_datos_g(op, 13, false, false, false, 1),
-            91 => self.arm_datos_g(op, 13, true, false, false, 1),
-            92 => self.arm_datos_g(op, 14, false, false, false, 1),
-            93 => self.arm_datos_g(op, 14, true, false, false, 1),
-            94 => self.arm_datos_g(op, 15, false, false, false, 1),
-            95 => self.arm_datos_g(op, 15, true, false, false, 1),
-            96 => self.arm_datos_g(op, 0, false, false, false, 2),
-            97 => self.arm_datos_g(op, 0, true, false, false, 2),
-            98 => self.arm_datos_g(op, 1, false, false, false, 2),
-            99 => self.arm_datos_g(op, 1, true, false, false, 2),
-            100 => self.arm_datos_g(op, 2, false, false, false, 2),
-            101 => self.arm_datos_g(op, 2, true, false, false, 2),
-            102 => self.arm_datos_g(op, 3, false, false, false, 2),
-            103 => self.arm_datos_g(op, 3, true, false, false, 2),
-            104 => self.arm_datos_g(op, 4, false, false, false, 2),
-            105 => self.arm_datos_g(op, 4, true, false, false, 2),
-            106 => self.arm_datos_g(op, 5, false, false, false, 2),
-            107 => self.arm_datos_g(op, 5, true, false, false, 2),
-            108 => self.arm_datos_g(op, 6, false, false, false, 2),
-            109 => self.arm_datos_g(op, 6, true, false, false, 2),
-            110 => self.arm_datos_g(op, 7, false, false, false, 2),
-            111 => self.arm_datos_g(op, 7, true, false, false, 2),
-            112 => self.arm_datos_g(op, 8, false, false, false, 2),
-            113 => self.arm_datos_g(op, 8, true, false, false, 2),
-            114 => self.arm_datos_g(op, 9, false, false, false, 2),
-            115 => self.arm_datos_g(op, 9, true, false, false, 2),
-            116 => self.arm_datos_g(op, 10, false, false, false, 2),
-            117 => self.arm_datos_g(op, 10, true, false, false, 2),
-            118 => self.arm_datos_g(op, 11, false, false, false, 2),
-            119 => self.arm_datos_g(op, 11, true, false, false, 2),
-            120 => self.arm_datos_g(op, 12, false, false, false, 2),
-            121 => self.arm_datos_g(op, 12, true, false, false, 2),
-            122 => self.arm_datos_g(op, 13, false, false, false, 2),
-            123 => self.arm_datos_g(op, 13, true, false, false, 2),
-            124 => self.arm_datos_g(op, 14, false, false, false, 2),
-            125 => self.arm_datos_g(op, 14, true, false, false, 2),
-            126 => self.arm_datos_g(op, 15, false, false, false, 2),
-            127 => self.arm_datos_g(op, 15, true, false, false, 2),
-            128 => self.arm_datos_g(op, 0, false, false, false, 3),
-            129 => self.arm_datos_g(op, 0, true, false, false, 3),
-            130 => self.arm_datos_g(op, 1, false, false, false, 3),
-            131 => self.arm_datos_g(op, 1, true, false, false, 3),
-            132 => self.arm_datos_g(op, 2, false, false, false, 3),
-            133 => self.arm_datos_g(op, 2, true, false, false, 3),
-            134 => self.arm_datos_g(op, 3, false, false, false, 3),
-            135 => self.arm_datos_g(op, 3, true, false, false, 3),
-            136 => self.arm_datos_g(op, 4, false, false, false, 3),
-            137 => self.arm_datos_g(op, 4, true, false, false, 3),
-            138 => self.arm_datos_g(op, 5, false, false, false, 3),
-            139 => self.arm_datos_g(op, 5, true, false, false, 3),
-            140 => self.arm_datos_g(op, 6, false, false, false, 3),
-            141 => self.arm_datos_g(op, 6, true, false, false, 3),
-            142 => self.arm_datos_g(op, 7, false, false, false, 3),
-            143 => self.arm_datos_g(op, 7, true, false, false, 3),
-            144 => self.arm_datos_g(op, 8, false, false, false, 3),
-            145 => self.arm_datos_g(op, 8, true, false, false, 3),
-            146 => self.arm_datos_g(op, 9, false, false, false, 3),
-            147 => self.arm_datos_g(op, 9, true, false, false, 3),
-            148 => self.arm_datos_g(op, 10, false, false, false, 3),
-            149 => self.arm_datos_g(op, 10, true, false, false, 3),
-            150 => self.arm_datos_g(op, 11, false, false, false, 3),
-            151 => self.arm_datos_g(op, 11, true, false, false, 3),
-            152 => self.arm_datos_g(op, 12, false, false, false, 3),
-            153 => self.arm_datos_g(op, 12, true, false, false, 3),
-            154 => self.arm_datos_g(op, 13, false, false, false, 3),
-            155 => self.arm_datos_g(op, 13, true, false, false, 3),
-            156 => self.arm_datos_g(op, 14, false, false, false, 3),
-            157 => self.arm_datos_g(op, 14, true, false, false, 3),
-            158 => self.arm_datos_g(op, 15, false, false, false, 3),
-            159 => self.arm_datos_g(op, 15, true, false, false, 3),
-            160 => self.arm_datos_g(op, 0, false, false, true, 0),
-            161 => self.arm_datos_g(op, 0, true, false, true, 0),
-            162 => self.arm_datos_g(op, 1, false, false, true, 0),
-            163 => self.arm_datos_g(op, 1, true, false, true, 0),
-            164 => self.arm_datos_g(op, 2, false, false, true, 0),
-            165 => self.arm_datos_g(op, 2, true, false, true, 0),
-            166 => self.arm_datos_g(op, 3, false, false, true, 0),
-            167 => self.arm_datos_g(op, 3, true, false, true, 0),
-            168 => self.arm_datos_g(op, 4, false, false, true, 0),
-            169 => self.arm_datos_g(op, 4, true, false, true, 0),
-            170 => self.arm_datos_g(op, 5, false, false, true, 0),
-            171 => self.arm_datos_g(op, 5, true, false, true, 0),
-            172 => self.arm_datos_g(op, 6, false, false, true, 0),
-            173 => self.arm_datos_g(op, 6, true, false, true, 0),
-            174 => self.arm_datos_g(op, 7, false, false, true, 0),
-            175 => self.arm_datos_g(op, 7, true, false, true, 0),
-            176 => self.arm_datos_g(op, 8, false, false, true, 0),
-            177 => self.arm_datos_g(op, 8, true, false, true, 0),
-            178 => self.arm_datos_g(op, 9, false, false, true, 0),
-            179 => self.arm_datos_g(op, 9, true, false, true, 0),
-            180 => self.arm_datos_g(op, 10, false, false, true, 0),
-            181 => self.arm_datos_g(op, 10, true, false, true, 0),
-            182 => self.arm_datos_g(op, 11, false, false, true, 0),
-            183 => self.arm_datos_g(op, 11, true, false, true, 0),
-            184 => self.arm_datos_g(op, 12, false, false, true, 0),
-            185 => self.arm_datos_g(op, 12, true, false, true, 0),
-            186 => self.arm_datos_g(op, 13, false, false, true, 0),
-            187 => self.arm_datos_g(op, 13, true, false, true, 0),
-            188 => self.arm_datos_g(op, 14, false, false, true, 0),
-            189 => self.arm_datos_g(op, 14, true, false, true, 0),
-            190 => self.arm_datos_g(op, 15, false, false, true, 0),
-            191 => self.arm_datos_g(op, 15, true, false, true, 0),
-            192 => self.arm_datos_g(op, 0, false, false, true, 1),
-            193 => self.arm_datos_g(op, 0, true, false, true, 1),
-            194 => self.arm_datos_g(op, 1, false, false, true, 1),
-            195 => self.arm_datos_g(op, 1, true, false, true, 1),
-            196 => self.arm_datos_g(op, 2, false, false, true, 1),
-            197 => self.arm_datos_g(op, 2, true, false, true, 1),
-            198 => self.arm_datos_g(op, 3, false, false, true, 1),
-            199 => self.arm_datos_g(op, 3, true, false, true, 1),
-            200 => self.arm_datos_g(op, 4, false, false, true, 1),
-            201 => self.arm_datos_g(op, 4, true, false, true, 1),
-            202 => self.arm_datos_g(op, 5, false, false, true, 1),
-            203 => self.arm_datos_g(op, 5, true, false, true, 1),
-            204 => self.arm_datos_g(op, 6, false, false, true, 1),
-            205 => self.arm_datos_g(op, 6, true, false, true, 1),
-            206 => self.arm_datos_g(op, 7, false, false, true, 1),
-            207 => self.arm_datos_g(op, 7, true, false, true, 1),
-            208 => self.arm_datos_g(op, 8, false, false, true, 1),
-            209 => self.arm_datos_g(op, 8, true, false, true, 1),
-            210 => self.arm_datos_g(op, 9, false, false, true, 1),
-            211 => self.arm_datos_g(op, 9, true, false, true, 1),
-            212 => self.arm_datos_g(op, 10, false, false, true, 1),
-            213 => self.arm_datos_g(op, 10, true, false, true, 1),
-            214 => self.arm_datos_g(op, 11, false, false, true, 1),
-            215 => self.arm_datos_g(op, 11, true, false, true, 1),
-            216 => self.arm_datos_g(op, 12, false, false, true, 1),
-            217 => self.arm_datos_g(op, 12, true, false, true, 1),
-            218 => self.arm_datos_g(op, 13, false, false, true, 1),
-            219 => self.arm_datos_g(op, 13, true, false, true, 1),
-            220 => self.arm_datos_g(op, 14, false, false, true, 1),
-            221 => self.arm_datos_g(op, 14, true, false, true, 1),
-            222 => self.arm_datos_g(op, 15, false, false, true, 1),
-            223 => self.arm_datos_g(op, 15, true, false, true, 1),
-            224 => self.arm_datos_g(op, 0, false, false, true, 2),
-            225 => self.arm_datos_g(op, 0, true, false, true, 2),
-            226 => self.arm_datos_g(op, 1, false, false, true, 2),
-            227 => self.arm_datos_g(op, 1, true, false, true, 2),
-            228 => self.arm_datos_g(op, 2, false, false, true, 2),
-            229 => self.arm_datos_g(op, 2, true, false, true, 2),
-            230 => self.arm_datos_g(op, 3, false, false, true, 2),
-            231 => self.arm_datos_g(op, 3, true, false, true, 2),
-            232 => self.arm_datos_g(op, 4, false, false, true, 2),
-            233 => self.arm_datos_g(op, 4, true, false, true, 2),
-            234 => self.arm_datos_g(op, 5, false, false, true, 2),
-            235 => self.arm_datos_g(op, 5, true, false, true, 2),
-            236 => self.arm_datos_g(op, 6, false, false, true, 2),
-            237 => self.arm_datos_g(op, 6, true, false, true, 2),
-            238 => self.arm_datos_g(op, 7, false, false, true, 2),
-            239 => self.arm_datos_g(op, 7, true, false, true, 2),
-            240 => self.arm_datos_g(op, 8, false, false, true, 2),
-            241 => self.arm_datos_g(op, 8, true, false, true, 2),
-            242 => self.arm_datos_g(op, 9, false, false, true, 2),
-            243 => self.arm_datos_g(op, 9, true, false, true, 2),
-            244 => self.arm_datos_g(op, 10, false, false, true, 2),
-            245 => self.arm_datos_g(op, 10, true, false, true, 2),
-            246 => self.arm_datos_g(op, 11, false, false, true, 2),
-            247 => self.arm_datos_g(op, 11, true, false, true, 2),
-            248 => self.arm_datos_g(op, 12, false, false, true, 2),
-            249 => self.arm_datos_g(op, 12, true, false, true, 2),
-            250 => self.arm_datos_g(op, 13, false, false, true, 2),
-            251 => self.arm_datos_g(op, 13, true, false, true, 2),
-            252 => self.arm_datos_g(op, 14, false, false, true, 2),
-            253 => self.arm_datos_g(op, 14, true, false, true, 2),
-            254 => self.arm_datos_g(op, 15, false, false, true, 2),
-            255 => self.arm_datos_g(op, 15, true, false, true, 2),
-            256 => self.arm_datos_g(op, 0, false, false, true, 3),
-            257 => self.arm_datos_g(op, 0, true, false, true, 3),
-            258 => self.arm_datos_g(op, 1, false, false, true, 3),
-            259 => self.arm_datos_g(op, 1, true, false, true, 3),
-            260 => self.arm_datos_g(op, 2, false, false, true, 3),
-            261 => self.arm_datos_g(op, 2, true, false, true, 3),
-            262 => self.arm_datos_g(op, 3, false, false, true, 3),
-            263 => self.arm_datos_g(op, 3, true, false, true, 3),
-            264 => self.arm_datos_g(op, 4, false, false, true, 3),
-            265 => self.arm_datos_g(op, 4, true, false, true, 3),
-            266 => self.arm_datos_g(op, 5, false, false, true, 3),
-            267 => self.arm_datos_g(op, 5, true, false, true, 3),
-            268 => self.arm_datos_g(op, 6, false, false, true, 3),
-            269 => self.arm_datos_g(op, 6, true, false, true, 3),
-            270 => self.arm_datos_g(op, 7, false, false, true, 3),
-            271 => self.arm_datos_g(op, 7, true, false, true, 3),
-            272 => self.arm_datos_g(op, 8, false, false, true, 3),
-            273 => self.arm_datos_g(op, 8, true, false, true, 3),
-            274 => self.arm_datos_g(op, 9, false, false, true, 3),
-            275 => self.arm_datos_g(op, 9, true, false, true, 3),
-            276 => self.arm_datos_g(op, 10, false, false, true, 3),
-            277 => self.arm_datos_g(op, 10, true, false, true, 3),
-            278 => self.arm_datos_g(op, 11, false, false, true, 3),
-            279 => self.arm_datos_g(op, 11, true, false, true, 3),
-            280 => self.arm_datos_g(op, 12, false, false, true, 3),
-            281 => self.arm_datos_g(op, 12, true, false, true, 3),
-            282 => self.arm_datos_g(op, 13, false, false, true, 3),
-            283 => self.arm_datos_g(op, 13, true, false, true, 3),
-            284 => self.arm_datos_g(op, 14, false, false, true, 3),
-            285 => self.arm_datos_g(op, 14, true, false, true, 3),
-            286 => self.arm_datos_g(op, 15, false, false, true, 3),
-            287 => self.arm_datos_g(op, 15, true, false, true, 3),
-            _ => unsafe { std::hint::unreachable_unchecked() },
-        }
-    }
-
     #[inline(always)]
-    fn arm_datos_g(&mut self, op: u32, codigo: u32, s: bool, inmediato: bool, por_registro: bool, tipo: u32) {
+    fn arm_datos(&mut self, op: u32, codigo: u32, s: bool, inmediato: bool, por_registro: bool, tipo: u32) {
         let rn = ((op >> 16) & 0xF) as usize;
         let rd = ((op >> 12) & 0xF) as usize;
 
@@ -1018,79 +697,9 @@ impl Cpu {
         }
     }
 
-    fn arm_transferencia<B: Bus>(&mut self, b: &mut B, op: u32) {
-        match (op >> 20) & 0x3F {
-            0 => self.arm_transferencia_g(b, op, false, false, false, false, false, false),
-            1 => self.arm_transferencia_g(b, op, false, false, false, false, false, true),
-            2 => self.arm_transferencia_g(b, op, false, false, false, false, true, false),
-            3 => self.arm_transferencia_g(b, op, false, false, false, false, true, true),
-            4 => self.arm_transferencia_g(b, op, false, false, false, true, false, false),
-            5 => self.arm_transferencia_g(b, op, false, false, false, true, false, true),
-            6 => self.arm_transferencia_g(b, op, false, false, false, true, true, false),
-            7 => self.arm_transferencia_g(b, op, false, false, false, true, true, true),
-            8 => self.arm_transferencia_g(b, op, false, false, true, false, false, false),
-            9 => self.arm_transferencia_g(b, op, false, false, true, false, false, true),
-            10 => self.arm_transferencia_g(b, op, false, false, true, false, true, false),
-            11 => self.arm_transferencia_g(b, op, false, false, true, false, true, true),
-            12 => self.arm_transferencia_g(b, op, false, false, true, true, false, false),
-            13 => self.arm_transferencia_g(b, op, false, false, true, true, false, true),
-            14 => self.arm_transferencia_g(b, op, false, false, true, true, true, false),
-            15 => self.arm_transferencia_g(b, op, false, false, true, true, true, true),
-            16 => self.arm_transferencia_g(b, op, false, true, false, false, false, false),
-            17 => self.arm_transferencia_g(b, op, false, true, false, false, false, true),
-            18 => self.arm_transferencia_g(b, op, false, true, false, false, true, false),
-            19 => self.arm_transferencia_g(b, op, false, true, false, false, true, true),
-            20 => self.arm_transferencia_g(b, op, false, true, false, true, false, false),
-            21 => self.arm_transferencia_g(b, op, false, true, false, true, false, true),
-            22 => self.arm_transferencia_g(b, op, false, true, false, true, true, false),
-            23 => self.arm_transferencia_g(b, op, false, true, false, true, true, true),
-            24 => self.arm_transferencia_g(b, op, false, true, true, false, false, false),
-            25 => self.arm_transferencia_g(b, op, false, true, true, false, false, true),
-            26 => self.arm_transferencia_g(b, op, false, true, true, false, true, false),
-            27 => self.arm_transferencia_g(b, op, false, true, true, false, true, true),
-            28 => self.arm_transferencia_g(b, op, false, true, true, true, false, false),
-            29 => self.arm_transferencia_g(b, op, false, true, true, true, false, true),
-            30 => self.arm_transferencia_g(b, op, false, true, true, true, true, false),
-            31 => self.arm_transferencia_g(b, op, false, true, true, true, true, true),
-            32 => self.arm_transferencia_g(b, op, true, false, false, false, false, false),
-            33 => self.arm_transferencia_g(b, op, true, false, false, false, false, true),
-            34 => self.arm_transferencia_g(b, op, true, false, false, false, true, false),
-            35 => self.arm_transferencia_g(b, op, true, false, false, false, true, true),
-            36 => self.arm_transferencia_g(b, op, true, false, false, true, false, false),
-            37 => self.arm_transferencia_g(b, op, true, false, false, true, false, true),
-            38 => self.arm_transferencia_g(b, op, true, false, false, true, true, false),
-            39 => self.arm_transferencia_g(b, op, true, false, false, true, true, true),
-            40 => self.arm_transferencia_g(b, op, true, false, true, false, false, false),
-            41 => self.arm_transferencia_g(b, op, true, false, true, false, false, true),
-            42 => self.arm_transferencia_g(b, op, true, false, true, false, true, false),
-            43 => self.arm_transferencia_g(b, op, true, false, true, false, true, true),
-            44 => self.arm_transferencia_g(b, op, true, false, true, true, false, false),
-            45 => self.arm_transferencia_g(b, op, true, false, true, true, false, true),
-            46 => self.arm_transferencia_g(b, op, true, false, true, true, true, false),
-            47 => self.arm_transferencia_g(b, op, true, false, true, true, true, true),
-            48 => self.arm_transferencia_g(b, op, true, true, false, false, false, false),
-            49 => self.arm_transferencia_g(b, op, true, true, false, false, false, true),
-            50 => self.arm_transferencia_g(b, op, true, true, false, false, true, false),
-            51 => self.arm_transferencia_g(b, op, true, true, false, false, true, true),
-            52 => self.arm_transferencia_g(b, op, true, true, false, true, false, false),
-            53 => self.arm_transferencia_g(b, op, true, true, false, true, false, true),
-            54 => self.arm_transferencia_g(b, op, true, true, false, true, true, false),
-            55 => self.arm_transferencia_g(b, op, true, true, false, true, true, true),
-            56 => self.arm_transferencia_g(b, op, true, true, true, false, false, false),
-            57 => self.arm_transferencia_g(b, op, true, true, true, false, false, true),
-            58 => self.arm_transferencia_g(b, op, true, true, true, false, true, false),
-            59 => self.arm_transferencia_g(b, op, true, true, true, false, true, true),
-            60 => self.arm_transferencia_g(b, op, true, true, true, true, false, false),
-            61 => self.arm_transferencia_g(b, op, true, true, true, true, false, true),
-            62 => self.arm_transferencia_g(b, op, true, true, true, true, true, false),
-            63 => self.arm_transferencia_g(b, op, true, true, true, true, true, true),
-            _ => unsafe { std::hint::unreachable_unchecked() },
-        }
-    }
-
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn arm_transferencia_g<B: Bus>(&mut self, b: &mut B, op: u32, registro: bool, pre: bool, sube: bool, byte: bool, escribe_base: bool, carga: bool) {
+    fn arm_transferencia<B: Bus>(&mut self, b: &mut B, op: u32, registro: bool, pre: bool, sube: bool, byte: bool, escribe_base: bool, carga: bool) {
         let rn = ((op >> 16) & 0xF) as usize;
         let rd = ((op >> 12) & 0xF) as usize;
         let desp = if registro {
@@ -1160,10 +769,10 @@ impl Cpu {
             self.r[rn] = final_;
         }
         let mut dir = inicio;
-        for i in 0..16usize {
-            if lista & (1 << i) == 0 {
-                continue;
-            }
+        let mut quedan = lista;
+        while quedan != 0 {
+            let i = quedan.trailing_zeros() as usize;
+            quedan &= quedan - 1;
             if carga {
                 let v = b.leer32(dir);
                 if i == 15 {
@@ -1195,6 +804,7 @@ impl Cpu {
     }
 
     // ------------------------------------------------------------ THUMB
+    #[inline(always)]
     fn alu_thumb(&mut self, codigo: u32, rd: usize, rs: usize) {
         let a = self.r[rd];
         let b = self.r[rs];
@@ -1258,6 +868,7 @@ impl Cpu {
         self.r[rd] = res;
     }
 
+    #[inline(always)]
     fn thumb<B: Bus>(&mut self, b: &mut B, op: u32) {
         match op >> 13 {
             0 => {
@@ -1392,6 +1003,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn thumb_010<B: Bus>(&mut self, b: &mut B, op: u32) {
         if op & 0x1000 == 0 {
             if op & 0x0C00 == 0 {
@@ -1539,4 +1151,84 @@ impl Cpu {
             self.r[rb] = final_;
         }
     }
+}
+
+// ---------------------------------------------------------------- tablas de despacho
+type Accion<B> = fn(&mut Cpu, &mut B, u32);
+struct Tablas<B>(std::marker::PhantomData<B>);
+
+/// Grupo 000: `K` = bits 20-24 en los altos y bits 4-7 en los bajos. Lo poco frecuente va al decodificador completo.
+fn arm_grupo0<B: Bus, const K: u32>(c: &mut Cpu, b: &mut B, op: u32) {
+    let (g, l) = (K >> 4, K & 15);
+    if g & 0x19 == 0x10 || l == 9 {
+        c.arm_especial(b, op);
+    } else if l & 9 == 9 {
+        c.arm_media_palabra(b, op);
+    } else {
+        c.arm_datos(op, g >> 1, g & 1 != 0, false, l & 1 != 0, l >> 1 & 3);
+    }
+}
+
+/// Resto de los grupos: `G` = bits 20-27.
+fn arm_grupos<B: Bus, const G: u32>(c: &mut Cpu, b: &mut B, op: u32) {
+    match G >> 5 {
+        1 => c.arm_datos(op, G >> 1 & 15, G & 1 != 0, true, false, 0),
+        2 | 3 => {
+            if G >> 5 == 3 && op & 0x10 != 0 {
+                return; // instrucción no definida
+            }
+            c.arm_transferencia(b, op, G >> 5 == 3, G & 16 != 0, G & 8 != 0, G & 4 != 0, G & 2 != 0, G & 1 != 0);
+        }
+        4 => c.arm_bloque(b, op),
+        5 => {
+            let off = ((op & 0x00FF_FFFF) << 8) as i32 >> 6;
+            if G & 16 != 0 {
+                c.r[14] = c.r[15].wrapping_sub(4);
+            }
+            c.saltar(off.wrapping_add(c.r[15] as i32) as u32);
+        }
+        _ => c.arm_especial(b, op),
+    }
+}
+
+/// THUMB: `T` = los 8 bits altos, conocidos al compilar.
+fn thumb_fijo<B: Bus, const T: u32>(c: &mut Cpu, b: &mut B, op: u32) {
+    c.thumb(b, (op & 0xFF) | T << 8);
+}
+
+macro_rules! fila {
+    ($f:ident, $b:ty, $base:expr) => {
+        [
+            $f::<$b, { $base }>, $f::<$b, { $base + 1 }>, $f::<$b, { $base + 2 }>, $f::<$b, { $base + 3 }>,
+            $f::<$b, { $base + 4 }>, $f::<$b, { $base + 5 }>, $f::<$b, { $base + 6 }>, $f::<$b, { $base + 7 }>,
+            $f::<$b, { $base + 8 }>, $f::<$b, { $base + 9 }>, $f::<$b, { $base + 10 }>, $f::<$b, { $base + 11 }>,
+            $f::<$b, { $base + 12 }>, $f::<$b, { $base + 13 }>, $f::<$b, { $base + 14 }>, $f::<$b, { $base + 15 }>,
+        ]
+    };
+}
+macro_rules! poner {
+    ($t:ident, $en:expr, $f:ident, $b:ty, $($h:literal)*) => {
+        $({
+            let f: [Accion<$b>; 16] = fila!($f, $b, $h * 16);
+            let mut i = 0;
+            while i < 16 {
+                $t[$en + $h * 16 + i] = f[i];
+                i += 1;
+            }
+        })*
+    };
+}
+
+impl<B: Bus> Tablas<B> {
+    const ARM: [Accion<B>; 1024] = {
+        let mut t: [Accion<B>; 1024] = [arm_grupos::<B, 0xC0>; 1024];
+        poner!(t, 0, arm_grupo0, B, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+        poner!(t, 512, arm_grupos, B, 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+        t
+    };
+    const THUMB: [Accion<B>; 256] = {
+        let mut t: [Accion<B>; 256] = [thumb_fijo::<B, 0>; 256];
+        poner!(t, 0, thumb_fijo, B, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+        t
+    };
 }

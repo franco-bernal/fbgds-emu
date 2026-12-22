@@ -1,9 +1,40 @@
-# ds-core
+# fbgds
 
-Motor propio de Nintendo DS (Rust, sin dependencias, pensado para WebAssembly).
+Motor de Nintendo DS escrito desde cero en Rust, sin dependencias, pensado para WebAssembly. Corre en el navegador, también en el teléfono.
+
+## Qué emula
+
+- Los dos procesadores: ARM9 (ARMv5TE, con CP15, ITCM y DTCM) y ARM7 (ARMv4T), con las llamadas de la BIOS resueltas en alto nivel.
+- Gráficos 2D de los dos motores: fondos de texto, afines y de mapa de bits, objetos, ventanas, mezclas, captura de pantalla.
+- Gráficos 3D: matrices, iluminación, texturas en todos los formatos, transparencias, sombras, niebla, sombreado por tramos y contornos.
+- Sonido (16 canales), pantalla táctil, DMA, temporizadores, reloj y guardado.
+
+## Cómo está organizado
+
+| Archivo | Contenido |
+|---|---|
+| `cpu.rs` | Intérprete ARM y THUMB. Despacho por tabla: una sola decisión por instrucción, con las variantes resueltas al compilar |
+| `nds.rs` | La consola: turnos de los procesadores, línea a línea |
+| `sistema.rs`, `bus.rs` | Memorias, bancos de VRAM y accesos por tabla de páginas |
+| `io.rs`, `cart.rs`, `backup.rs`, `rtc.rs` | Registros, DMA, cartucho, guardado y reloj |
+| `video.rs` | Motores 2D |
+| `gx.rs` | Geometría 3D y dibujo por software |
+| `malla.rs` | Exporta la escena 3D para que la dibuje la GPU |
+| `audio.rs`, `bios.rs`, `boot.rs` | Sonido, BIOS de alto nivel y arranque |
+| `web.rs` | Interfaz para el navegador |
+
+Con la GPU activa (`ds_gpu`), el motor entrega la geometría, las texturas y qué parte de la pantalla es 3D, y no dibuja ese 3D: lo hace el navegador a
+la resolución de la pantalla. Si el juego captura la imagen, ese cuadro se dibuja completo por software.
+
+## Compilar y probar
+
+```bash
+cargo test
+cargo build --release --target wasm32-unknown-unknown
+```
+
+No incluye juegos ni BIOS.
 
 ## Estado
 
-Etapa 1: los dos procesadores. `Cpu` es un ARM con ARMv4T (ARM7) y ARMv5TE (ARM9: CLZ, BLX, QADD/QSUB, SMULxy y familia, LDRD/STRD, CP15, cambio ARM/THUMB al cargar el PC). La memoria se conecta con el trait `Bus`. 7 pruebas con instrucciones escritas a mano (`cargo test`).
-
-Sigue: mapa de memoria, arranque directo desde la cabecera de la ROM, DMA y temporizadores, gráficos 2D, pantalla táctil, sonido y por último el 3D.
+En pruebas. Faltan los estados guardados, la ventana de objetos y verificar más juegos.

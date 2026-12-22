@@ -4,6 +4,15 @@ pub trait Bus {
     fn leer8(&mut self, dir: u32) -> u8;
     fn leer16(&mut self, dir: u32) -> u16;
     fn leer32(&mut self, dir: u32) -> u32;
+    /// Lectura de instrucciones: casi siempre caen en la misma página que la anterior.
+    #[inline(always)]
+    fn codigo16(&mut self, dir: u32) -> u16 {
+        self.leer16(dir)
+    }
+    #[inline(always)]
+    fn codigo32(&mut self, dir: u32) -> u32 {
+        self.leer32(dir)
+    }
     fn escribir8(&mut self, dir: u32, v: u8);
     fn escribir16(&mut self, dir: u32, v: u16);
     fn escribir32(&mut self, dir: u32, v: u32);

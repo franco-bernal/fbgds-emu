@@ -8,7 +8,6 @@ pub const IRQ_HBLANK: u32 = 1;
 pub const IRQ_VCOUNT: u32 = 2;
 pub const IRQ_TIMER0: u32 = 3;
 pub const IRQ_DMA0: u32 = 8;
-pub const IRQ_TECLAS: u32 = 12;
 pub const IRQ_IPC_SYNC: u32 = 16;
 pub const IRQ_IPC_ENVIO_VACIO: u32 = 17;
 pub const IRQ_IPC_RECIBO: u32 = 18;
@@ -53,9 +52,6 @@ impl Sistema {
     }
 
     pub fn io_leer16(&mut self, proc: usize, a: u32) -> u16 {
-        if let Some(t) = self.traza.as_mut() {
-            *t.entry((proc, a & !1, false)).or_insert(0) += 1;
-        }
         if a >> 20 == 0x041 {
             return (self.io_leer32(proc, a & !3) >> ((a & 2) * 8)) as u16;
         }
@@ -169,14 +165,10 @@ impl Sistema {
         let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal, version: self.tex_version };
         let d3 = u32::from_le_bytes([self.io9[0x60], self.io9[0x61], self.io9[0x62], self.io9[0x63]]);
         let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
-        #[cfg(not(target_arch = "wasm32"))]
         let t0 = crate::Reloj::now();
         self.gx.fijar_regs(&self.io9);
         self.gx.renderizar(&mem, d3, cc);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.perf[2] += t0.elapsed().as_nanos() as u64;
-        }
+        self.perf[2] += t0.elapsed().as_nanos() as u64;
         self.gx.restaurar_lista(guardada);
     }
 
@@ -248,9 +240,6 @@ impl Sistema {
     }
 
     pub fn io_escribir16(&mut self, proc: usize, a: u32, v: u16) {
-        if let Some(t) = self.traza.as_mut() {
-            *t.entry((proc, a & !1, true)).or_insert(0) += 1;
-        }
         let off = (a & 0x1FFE) as usize;
         match off {
             0x004 => {
@@ -259,9 +248,6 @@ impl Sistema {
                 return;
             }
             0x180 => {
-                if crate::traza("TRAZA_IPC") {
-                    eprintln!("IPC{} <- {:04x}", if proc == 0 { 9 } else { 7 }, v);
-                }
                 self.ipc_sync[proc] = (self.ipc_sync[proc] & 0x000F) | (v & 0x6F00);
                 if v & 0x2000 != 0 && self.ipc_sync[1 - proc] & 0x4000 != 0 {
                     self.pedir_irq(1 - proc, IRQ_IPC_SYNC);
@@ -325,9 +311,6 @@ impl Sistema {
                 let cnt = crudo16(self.io(proc), 0x1A0);
                 if cnt & 0x8000 != 0 {
                     let r = self.guardado.transferir(v as u8, cnt & 0x40 != 0);
-                    if crate::traza("TRAZA_AUX") {
-                        eprintln!("AUX{} cnt={:04x} <- {:02x} -> {:02x}", proc, cnt, v as u8, r);
-                    }
                     self.aux_dato = r;
                 }
                 return;
@@ -371,12 +354,6 @@ impl Sistema {
         }
         // Registros de DMA
         if (0x0B0..0x0E0).contains(&off) {
-            if false {
-                self.parar = true;
-            }
-            if crate::traza("TRAZA_DMA") {
-                eprintln!("DMA{} reg {:03x} <- {:04x}", proc, off, v);
-            }
             let n = (off - 0x0B0) / 12;
             let campo = (off - 0x0B0) % 12;
             let d = &mut self.dma[proc][n];
@@ -459,9 +436,6 @@ impl Sistema {
         }
     }
     fn fifo_enviar(&mut self, proc: usize, v: u32) {
-        if crate::traza("TRAZA_FIFO") {
-            eprintln!("FIFO{} envia {:08x} (cola {})", if proc == 0 { 9 } else { 7 }, v, self.fifo[proc].len());
-        }
         if self.fifo_cnt[proc] & 0x8000 == 0 {
             return;
         }
@@ -482,7 +456,6 @@ impl Sistema {
         }
         match self.fifo[otro].pop_front() {
             Some(v) => {
-                if crate::traza("TRAZA_FIFO") { eprintln!("FIFO{} recibe {:08x}", if proc == 0 { 9 } else { 7 }, v); }
                 self.fifo_ultimo[proc] = v;
                 if self.fifo[otro].is_empty() && self.fifo_cnt[otro] & 4 != 0 {
                     self.pedir_irq(otro, IRQ_IPC_ENVIO_VACIO);
@@ -649,10 +622,6 @@ impl Sistema {
                     let timing = if proc == 0 { (c >> 11) & 7 } else { (c >> 12) & 3 };
                     let es_cart = if proc == 0 { timing == 5 } else { timing == 2 };
                     if es_cart {
-                        if crate::traza("TRAZA_DMA") {
-                            let d = self.dma[proc][n];
-                            eprintln!("DMA cart ch{} dst={:08x} cnt={} ctl={:04x} buf={}", n, d.destino_int, d.cuenta_int, d.control, self.cart_buf.len());
-                        }
                         self.dma_ejecutar(proc, n);
                         hecho = true;
                     }

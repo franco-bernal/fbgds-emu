@@ -3,7 +3,7 @@
 //!
 //! El dibujo por software sigue haciéndose a resolución nativa: con él se sabe en qué píxeles de la pantalla se ve el 3D.
 
-use crate::gx::{muestrear, MemTex, Poligono};
+use crate::gx::{muestrear, Lista, MemTex, Poligono};
 use std::collections::HashMap;
 
 /// Números por vértice: x, y (píxeles nativos), z (-1..1), 1/w, r, g, b (0..1), s, t (téxeles), normal (0,0,0 si no usa luces).
@@ -158,7 +158,7 @@ impl Malla {
     }
 
     /// Prepara la escena: primero los opacos y después los translúcidos y las sombras, en el orden del juego.
-    pub fn exportar(&mut self, lista: &[Poligono], mem: &MemTex, texturas: bool, info: Vec<u32>, version: u32) {
+    pub fn exportar(&mut self, lista: &Lista, mem: &MemTex, texturas: bool, info: Vec<u32>, version: u32) {
         // sin cambios en los bancos de texturas, lo reconocido en el cuadro anterior sigue valiendo
         if self.version != version {
             self.version = version;
@@ -173,14 +173,15 @@ impl Malla {
         e.verts.clear();
         e.lotes.clear();
         for pasada in 0..2u32 {
-            for p in lista {
+            for p in &lista.p {
                 let alfa = (p.attr >> 16) & 31;
                 let sombra = (p.attr >> 4) & 3 == 3;
                 let mascara = sombra && (p.attr >> 24) & 63 == 0;
                 if (alfa == 0 && !mascara) || (pasada == 1) != (alfa < 31 || sombra) {
                     continue;
                 }
-                if p.v[..p.n].iter().any(|v| !(v.iw > 0.0) || !v.x.is_finite() || !v.y.is_finite()) {
+                let vs = lista.vertices(p);
+                if vs.iter().any(|v| !(v.iw > 0.0) || !v.x.is_finite() || !v.y.is_finite()) {
                     continue;
                 }
                 let fmt = (p.tex >> 26) & 7;
@@ -196,13 +197,13 @@ impl Malla {
                         8 << ((p.tex >> 20) & 7), 8 << ((p.tex >> 23) & 7), pasada,
                     ]);
                 }
-                for i in 1..p.n - 1 {
-                    for v in [&p.v[0], &p.v[i], &p.v[i + 1]] {
+                for i in 1..vs.len() - 1 {
+                    for v in [&vs[0], &vs[i], &vs[i + 1]] {
                         e.verts.extend_from_slice(&[v.x, v.y, v.z, v.iw, v.r / 31.0, v.g / 31.0, v.b / 31.0, v.s, v.t, v.n[0], v.n[1], v.n[2]]);
                     }
                 }
                 let nl = e.lotes.len();
-                e.lotes[nl - 7] += (p.n as u32 - 2) * 3;
+                e.lotes[nl - 7] += (p.n - 2) * 3;
             }
         }
         self.serie = self.serie.wrapping_add(1);
@@ -218,22 +219,27 @@ impl Malla {
     /// Separa una línea ya compuesta en «parte del 3D» y «el resto». `queda` (0..16) es lo que deja pasar el brillo maestro.
     pub fn linea(&mut self, y: usize, pantalla: &[u32], tresd: &[u32], peso: &[u8], queda: u32) {
         let n = crate::gx::ANCHO;
+        let mascara = &mut self.mascara[y * n..(y + 1) * n];
+        let capa = &mut self.capa[y * n..(y + 1) * n];
+        // lo más común: la línea entera es 3D sin nada encima
+        if queda == 16 && peso.iter().all(|&p| p == 16) && tresd.iter().all(|&t| t != 0) {
+            mascara.fill(1);
+            capa.fill(0);
+            return;
+        }
         for x in 0..n {
             let (c, t) = (pantalla[x], tresd[x]);
-            let g = peso[x] as u32 * queda; // 0..256
-            let i = y * n + x;
-            self.mascara[i] = if t == 0 { 0 } else if g > 0 { 1 } else { 2 };
-            self.capa[i] = if t == 0 || g == 0 {
-                c | 0xFF00_0000
+            let g = peso[x] as u32 * queda; // 0..256: cuánto del 3D llega al color final
+            (mascara[x], capa[x]) = if t == 0 {
+                (0, c | 0xFF00_0000)
+            } else if g == 0 {
+                (2, c | 0xFF00_0000)
+            } else if g == 256 {
+                (1, 0)
             } else {
                 let r = |s: u32| (((c >> s) & 255) as i32 - (((t >> s) & 255) * g / 256) as i32).max(0) as u32;
-                // con el 3D entero el resto es cero; el redondeo de los fundidos (1 o 2 niveles) se descarta
-                let k = if g == 256 { 0 } else { r(0) | r(8) << 8 | r(16) << 16 };
-                (255 - (g * 255 / 256)) << 24 | k
+                (1, (255 - (g * 255 / 256)) << 24 | r(16) << 16 | r(8) << 8 | r(0))
             };
-            if g == 256 && t != 0 {
-                self.capa[i] = 0;
-            }
         }
     }
 

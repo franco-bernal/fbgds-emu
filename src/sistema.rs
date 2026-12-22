@@ -8,11 +8,6 @@ pub fn leer_io16(io: &[u8], off: usize) -> u16 {
     io[off] as u16 | (io[off + 1] as u16) << 8
 }
 
-pub fn vigilar() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("WATCH").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()).unwrap_or(0))
-}
-
 pub const RAM: usize = 4 << 20;
 pub const VRAM_TOTAL: usize = 0xA4000;
 
@@ -35,6 +30,9 @@ pub struct Dma {
     pub destino_int: u32,
     pub cuenta_int: u32,
 }
+
+/// Páginas de 16 KB de las tablas de acceso rápido (cubren los primeros 64 MB del mapa).
+const PAGINAS: usize = 0x1000;
 
 pub struct Sistema {
     pub ram: Vec<u8>,
@@ -71,7 +69,6 @@ pub struct Sistema {
     pub ext_bg: [[u32; 4]; 2],
     pub ext_obj: [u32; 2],
     pub gx: crate::gx::Gx,
-    pub pc_dbg: u32,
     pub perf: [u64; 16],
     /// Cuenta de escrituras de las CPU y lecturas con efecto (FIFO, cartucho): sirve para detectar bucles de espera.
     pub escr: u64,
@@ -128,12 +125,10 @@ pub struct Sistema {
     pub cart_cuenta: u32,
     pub guardado: crate::backup::Flash,
     pub aux_dato: u8,
-    pub parar: bool,
     pub flash: Vec<u8>,
     pub flash_wel: bool,
     pub spi_cmd: u8,
     pub rtc: crate::rtc::Rtc,
-    pub traza: Option<std::collections::HashMap<(usize, u32, bool), u32>>,
     pub vblank_flag: bool,
     pub spi_estado: u8,
     pub spi_cuenta: u8,
@@ -145,6 +140,8 @@ pub struct Sistema {
     pub pag9: Vec<usize>,
     pub pag7l: Vec<usize>,
     pub pag7e: Vec<usize>,
+    /// página de código en uso de cada procesador: (número de página, dirección en memoria)
+    codigo: [(u32, usize); 2],
 }
 
 impl Sistema {
@@ -180,7 +177,6 @@ impl Sistema {
             ext_bg: [[u32::MAX; 4]; 2],
             ext_obj: [u32::MAX; 2],
             gx: crate::gx::Gx::nuevo(),
-            pc_dbg: 0,
             perf: [0; 16],
             escr: 0,
             pal_sucia: true,
@@ -226,12 +222,10 @@ impl Sistema {
             cart_cuenta: 0,
             guardado: crate::backup::Flash::nuevo(),
             aux_dato: 0,
-            parar: false,
             flash: Vec::new(),
             flash_wel: false,
             spi_cmd: 0,
             rtc: Default::default(),
-            traza: None,
             vblank_flag: false,
             spi_estado: 0,
             spi_cuenta: 0,
@@ -239,31 +233,29 @@ impl Sistema {
             spi_salida: 0,
             spi_valor: 0,
             video: crate::video::Video::nuevo(),
-            pag9: vec![0; 0x4000],
-            pag7l: vec![0; 0x4000],
-            pag7e: vec![0; 0x4000],
+            pag9: vec![0; PAGINAS],
+            pag7l: vec![0; PAGINAS],
+            pag7e: vec![0; PAGINAS],
+            codigo: [(u32::MAX, 0); 2],
         }
     }
 
     /// Recalcula las tablas de páginas de memoria plana (tras cambiar CP15 o WRAMCNT).
+    /// Una página vale solo si sus 16 KB son contiguos en la misma memoria; si no, queda en 0 y va por el camino lento.
     pub fn remapear_mem(&mut self) {
-        for p in 0..0x4000usize {
-            let a = (p as u32) << 12;
-            let v9 = match self.plano9(a) {
-                Some((m, i)) => m.as_ptr() as usize + i,
-                None => 0,
-            };
-            let v7l = match self.plano7(a) {
-                Some((m, i)) => m.as_ptr() as usize + i,
-                None => 0,
-            };
-            let v7e = match self.plano7_mut(a) {
-                Some((m, i)) => m.as_ptr() as usize + i,
-                None => 0,
-            };
-            self.pag9[p] = v9;
-            self.pag7l[p] = v7l;
-            self.pag7e[p] = v7e;
+        self.codigo = [(u32::MAX, 0); 2];
+        fn pagina(donde: impl Fn(u32) -> usize, a: u32) -> usize {
+            let m = donde(a);
+            if m != 0 && (1..4).all(|k| donde(a + k * 0x1000) == m + k as usize * 0x1000) { m } else { 0 }
+        }
+        let dir = |p: Option<(&[u8], usize)>| p.map_or(0, |(m, i)| m.as_ptr() as usize + i);
+        for p in 0..PAGINAS {
+            let a = (p as u32) << 14;
+            let p9 = pagina(|a| dir(self.plano9(a)), a);
+            let p7 = pagina(|a| dir(self.plano7(a)), a);
+            self.pag9[p] = p9;
+            self.pag7l[p] = p7;
+            self.pag7e[p] = if a < 0x4000 { 0 } else { p7 }; // la BIOS no se escribe
         }
     }
 
@@ -421,7 +413,6 @@ impl Sistema {
         }
     }
 
-
     // ------------------------------------------------------------------ memoria plana (acceso rápido)
     /// Región de memoria "plana" del ARM9 que contiene `a` (RAM, WRAM compartida, ITCM, DTCM): bloque y posición.
     #[inline(always)]
@@ -439,23 +430,6 @@ impl Sistema {
         }
     }
     #[inline(always)]
-    fn plano9_mut(&mut self, a: u32) -> Option<(&mut [u8], usize)> {
-        if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
-            return Some((&mut self.dtcm, (a - self.dtcm_base) as usize));
-        }
-        if self.itcm_activa && a < 0x0200_0000 && a < self.itcm_tam.max(0x8000) {
-            return Some((&mut self.itcm, (a & 0x7FFF) as usize));
-        }
-        match a >> 24 {
-            2 => Some((&mut self.ram, (a as usize) & (RAM - 1))),
-            3 => match self.indice_wram9(a) {
-                Some(i) => Some((&mut self.wram[..], i)),
-                None => None,
-            },
-            _ => None,
-        }
-    }
-    #[inline(always)]
     fn plano7(&self, a: u32) -> Option<(&[u8], usize)> {
         match a >> 24 {
             0 if a < 0x4000 => Some((&self.bios7, a as usize)),
@@ -468,23 +442,6 @@ impl Sistema {
                     }
                 } else {
                     Some((&self.wram7, (a & 0xFFFF) as usize))
-                }
-            }
-            _ => None,
-        }
-    }
-    #[inline(always)]
-    fn plano7_mut(&mut self, a: u32) -> Option<(&mut [u8], usize)> {
-        match a >> 24 {
-            2 => Some((&mut self.ram, (a as usize) & (RAM - 1))),
-            3 => {
-                if a < 0x0380_0000 {
-                    match self.indice_wram7(a) {
-                        Some(i) => Some((&mut self.wram[..], i)),
-                        None => Some((&mut self.wram7, (a & 0xFFFF) as usize)),
-                    }
-                } else {
-                    Some((&mut self.wram7, (a & 0xFFFF) as usize))
                 }
             }
             _ => None,
@@ -510,9 +467,6 @@ impl Sistema {
         }
     }
     fn escribir_byte9(&mut self, a: u32, v: u8) {
-        if a >> 2 == vigilar() >> 2 && vigilar() != 0 {
-            eprintln!("ARM9 escribe {:08x} <- {:02x} pc={:08x}", a, v, self.pc_dbg);
-        }
         if self.dtcm_activa && a.wrapping_sub(self.dtcm_base) < 0x4000 {
             self.dtcm[(a - self.dtcm_base) as usize] = v;
             return;
@@ -545,11 +499,6 @@ impl Sistema {
     }
 
     pub(crate) fn leer_byte7(&mut self, a: u32) -> u8 {
-        if a >> 24 == 2 {
-            if let Some(t) = self.traza.as_mut() {
-                *t.entry((1, a & !3, false)).or_insert(0) += 1;
-            }
-        }
         match a >> 24 {
             0 => {
                 if a < 0x4000 {
@@ -575,12 +524,6 @@ impl Sistema {
         }
     }
     fn escribir_byte7(&mut self, a: u32, v: u8) {
-        if a >> 24 == 2 && self.traza.is_some() {
-            *self.traza.as_mut().unwrap().entry((7, a, true)).or_insert(0) += 1;
-        }
-        if a >> 2 == vigilar() >> 2 && vigilar() != 0 {
-            eprintln!("ARM7 escribe {:08x} <- {:02x}", a, v);
-        }
         match a >> 24 {
             2 => self.ram[(a as usize) & (RAM - 1)] = v,
             3 => {
@@ -611,86 +554,155 @@ pub struct Bus7<'a>(pub &'a mut Sistema);
 
 macro_rules! pag {
     ($t:expr, $a:expr) => {
-        if $a >> 26 == 0 { unsafe { *$t.get_unchecked(($a >> 12) as usize) } } else { 0 }
+        if $a >> 26 == 0 { unsafe { *$t.get_unchecked(($a >> 14) as usize) } } else { 0 }
     };
 }
 
+/// Accesos a memoria de un procesador: la parte rápida (RAM y memorias internas, por tabla de páginas) va en línea
+/// y lo demás (registros, vídeo, direcciones sin memoria) en funciones aparte.
+macro_rules! accesos {
+    ($lee:ident, $escribe:ident) => {
+        #[inline(always)]
+        fn leer8(&mut self, a: u32) -> u8 {
+            let p = pag!(self.0.$lee, a);
+            if p != 0 { unsafe { *((p + (a & 0x3FFF) as usize) as *const u8) } } else { self.leer8_lento(a) }
+        }
+        #[inline(always)]
+        fn leer16(&mut self, a: u32) -> u16 {
+            let p = pag!(self.0.$lee, a);
+            if p != 0 {
+                u16::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0x3FFE) as usize) as *const u16) })
+            } else {
+                self.leer16_lento(a & !1)
+            }
+        }
+        #[inline(always)]
+        fn leer32(&mut self, a: u32) -> u32 {
+            let p = pag!(self.0.$lee, a);
+            if p != 0 {
+                u32::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0x3FFC) as usize) as *const u32) })
+            } else {
+                self.leer32_lento(a & !3)
+            }
+        }
+        #[inline(always)]
+        fn escribir8(&mut self, a: u32, v: u8) {
+            self.0.escr = self.0.escr.wrapping_add(1);
+            let p = pag!(self.0.$escribe, a);
+            if p != 0 { unsafe { *((p + (a & 0x3FFF) as usize) as *mut u8) = v } } else { self.escribir8_lento(a, v) }
+        }
+        #[inline(always)]
+        fn escribir16(&mut self, a: u32, v: u16) {
+            self.0.escr = self.0.escr.wrapping_add(1);
+            let p = pag!(self.0.$escribe, a);
+            if p != 0 {
+                unsafe { std::ptr::write_unaligned((p + (a & 0x3FFE) as usize) as *mut u16, v.to_le()) }
+            } else {
+                self.escribir16_lento(a & !1, v)
+            }
+        }
+        #[inline(always)]
+        fn escribir32(&mut self, a: u32, v: u32) {
+            self.0.escr = self.0.escr.wrapping_add(1);
+            let p = pag!(self.0.$escribe, a);
+            if p != 0 {
+                unsafe { std::ptr::write_unaligned((p + (a & 0x3FFC) as usize) as *mut u32, v.to_le()) }
+            } else {
+                self.escribir32_lento(a & !3, v)
+            }
+        }
+    };
+}
+
+/// La otra parte de `accesos!`: direcciones que no son memoria plana.
+macro_rules! accesos_lentos {
+    ($bus:ident, $proc:literal, $leer:ident, $escribir:ident) => {
+        impl $bus<'_> {
+            #[inline(never)]
+            fn leer8_lento(&mut self, a: u32) -> u8 {
+                self.0.$leer(a)
+            }
+            #[inline(never)]
+            fn leer16_lento(&mut self, a: u32) -> u16 {
+                if a >> 24 == 4 {
+                    return self.0.io_leer16($proc, a);
+                }
+                self.0.$leer(a) as u16 | (self.0.$leer(a + 1) as u16) << 8
+            }
+            #[inline(never)]
+            fn leer32_lento(&mut self, a: u32) -> u32 {
+                if a >> 24 == 4 {
+                    return self.0.io_leer32($proc, a);
+                }
+                self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
+            }
+            #[inline(never)]
+            fn escribir8_lento(&mut self, a: u32, v: u8) {
+                self.0.$escribir(a, v)
+            }
+            #[inline(never)]
+            fn escribir16_lento(&mut self, a: u32, v: u16) {
+                if a >> 24 == 4 {
+                    return self.0.io_escribir16($proc, a, v);
+                }
+                self.0.$escribir(a, v as u8);
+                self.0.$escribir(a + 1, (v >> 8) as u8);
+            }
+            #[inline(never)]
+            fn escribir32_lento(&mut self, a: u32, v: u32) {
+                if a >> 24 == 4 {
+                    return self.0.io_escribir32($proc, a, v);
+                }
+                self.escribir16(a, v as u16);
+                self.escribir16(a + 2, (v >> 16) as u16);
+            }
+        }
+    };
+}
+accesos_lentos!(Bus9, 0, leer_byte9, escribir_byte9);
+accesos_lentos!(Bus7, 1, leer_byte7, escribir_byte7);
+
+macro_rules! leer_codigo {
+    ($p:literal) => {
+        #[inline(always)]
+        fn codigo16(&mut self, a: u32) -> u16 {
+            let (pagina, m) = self.0.codigo[$p];
+            if a >> 14 == pagina {
+                return u16::from_le(unsafe { std::ptr::read_unaligned((m + (a & 0x3FFE) as usize) as *const u16) });
+            }
+            self.cambiar_pagina(a);
+            self.leer16(a)
+        }
+        #[inline(always)]
+        fn codigo32(&mut self, a: u32) -> u32 {
+            let (pagina, m) = self.0.codigo[$p];
+            if a >> 14 == pagina {
+                return u32::from_le(unsafe { std::ptr::read_unaligned((m + (a & 0x3FFC) as usize) as *const u32) });
+            }
+            self.cambiar_pagina(a);
+            self.leer32(a)
+        }
+    };
+}
+macro_rules! cambiar_pagina {
+    ($bus:ident, $p:literal, $tabla:ident) => {
+        impl $bus<'_> {
+            #[inline(never)]
+            fn cambiar_pagina(&mut self, a: u32) {
+                let m = pag!(self.0.$tabla, a);
+                if m != 0 {
+                    self.0.codigo[$p] = (a >> 14, m);
+                }
+            }
+        }
+    };
+}
+cambiar_pagina!(Bus9, 0, pag9);
+cambiar_pagina!(Bus7, 1, pag7l);
+
 impl Bus for Bus9<'_> {
-    #[inline]
-    fn leer8(&mut self, a: u32) -> u8 {
-        let p = pag!(self.0.pag9, a);
-        if p != 0 {
-            return unsafe { *((p + (a & 0xFFF) as usize) as *const u8) };
-        }
-        self.0.leer_byte9(a)
-    }
-    #[inline]
-    fn leer16(&mut self, a: u32) -> u16 {
-        let a = a & !1;
-        let p = pag!(self.0.pag9, a);
-        if p != 0 {
-            return u16::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u16) });
-        }
-        if a >> 24 == 4 {
-            return self.0.io_leer16(0, a);
-        }
-        self.0.leer_byte9(a) as u16 | (self.0.leer_byte9(a + 1) as u16) << 8
-    }
-    #[inline]
-    fn leer32(&mut self, a: u32) -> u32 {
-        let a = a & !3;
-        let p = pag!(self.0.pag9, a);
-        if p != 0 {
-            return u32::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u32) });
-        }
-        if a >> 24 == 4 {
-            return self.0.io_leer32(0, a);
-        }
-        self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
-    }
-    #[inline]
-    fn escribir8(&mut self, a: u32, v: u8) {
-        self.0.escr = self.0.escr.wrapping_add(1);
-        let p = pag!(self.0.pag9, a);
-        if p != 0 {
-            unsafe { *((p + (a & 0xFFF) as usize) as *mut u8) = v };
-            return;
-        }
-        self.0.escribir_byte9(a, v)
-    }
-    #[inline]
-    fn escribir16(&mut self, a: u32, v: u16) {
-        let a = a & !1;
-        self.0.escr = self.0.escr.wrapping_add(1);
-        let p = pag!(self.0.pag9, a);
-        if p != 0 {
-            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u16, v.to_le()) };
-            return;
-        }
-        if a >> 24 == 4 {
-            return self.0.io_escribir16(0, a, v);
-        }
-        self.0.escribir_byte9(a, v as u8);
-        self.0.escribir_byte9(a + 1, (v >> 8) as u8);
-    }
-    #[inline]
-    fn escribir32(&mut self, a: u32, v: u32) {
-        let a = a & !3;
-        self.0.escr = self.0.escr.wrapping_add(1);
-        let p = pag!(self.0.pag9, a);
-        if p != 0 {
-            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u32, v.to_le()) };
-            return;
-        }
-        if a >> 24 == 4 {
-            return self.0.io_escribir32(0, a, v);
-        }
-        if a == vigilar() {
-            eprintln!("ARM9 escribe32 {:08x} <- {:08x} pc={:08x}", a, v, self.0.pc_dbg);
-        }
-        self.escribir16(a, v as u16);
-        self.escribir16(a + 2, (v >> 16) as u16);
-    }
+    leer_codigo!(0);
+    accesos!(pag9, pag9);
     fn swi(&mut self, cpu: &mut crate::Cpu, n: u8) -> bool {
         let dir = self.0.dtcm_base.wrapping_add(0x3FF8);
         crate::bios::llamar(self, cpu, n, true, dir, 0)
@@ -708,7 +720,6 @@ impl Bus for Bus9<'_> {
     }
     fn cp15_escribir(&mut self, cn: u32, cm: u32, op2: u32, v: u32) {
         let s = &mut *self.0;
-        if crate::traza("TRAZA_CP15") { eprintln!("CP15 c{},c{},{} <- {:08x}", cn, cm, op2, v); }
         match (cn, cm, op2) {
             (1, 0, 0) => {
                 s.cp15_control = v;
@@ -733,78 +744,8 @@ impl Bus for Bus9<'_> {
 }
 
 impl Bus for Bus7<'_> {
-    #[inline]
-    fn leer8(&mut self, a: u32) -> u8 {
-        let p = pag!(self.0.pag7l, a);
-        if p != 0 {
-            return unsafe { *((p + (a & 0xFFF) as usize) as *const u8) };
-        }
-        self.0.leer_byte7(a)
-    }
-    #[inline]
-    fn leer16(&mut self, a: u32) -> u16 {
-        let a = a & !1;
-        let p = pag!(self.0.pag7l, a);
-        if p != 0 {
-            return u16::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u16) });
-        }
-        if a >> 24 == 4 {
-            return self.0.io_leer16(1, a);
-        }
-        self.0.leer_byte7(a) as u16 | (self.0.leer_byte7(a + 1) as u16) << 8
-    }
-    #[inline]
-    fn leer32(&mut self, a: u32) -> u32 {
-        let a = a & !3;
-        let p = pag!(self.0.pag7l, a);
-        if p != 0 {
-            return u32::from_le(unsafe { std::ptr::read_unaligned((p + (a & 0xFFF) as usize) as *const u32) });
-        }
-        if a >> 24 == 4 {
-            return self.0.io_leer32(1, a);
-        }
-        self.leer16(a) as u32 | (self.leer16(a + 2) as u32) << 16
-    }
-    #[inline]
-    fn escribir8(&mut self, a: u32, v: u8) {
-        self.0.escr = self.0.escr.wrapping_add(1);
-        let p = pag!(self.0.pag7e, a);
-        if p != 0 {
-            unsafe { *((p + (a & 0xFFF) as usize) as *mut u8) = v };
-            return;
-        }
-        self.0.escribir_byte7(a, v)
-    }
-    #[inline]
-    fn escribir16(&mut self, a: u32, v: u16) {
-        let a = a & !1;
-        self.0.escr = self.0.escr.wrapping_add(1);
-        let p = pag!(self.0.pag7e, a);
-        if p != 0 {
-            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u16, v.to_le()) };
-            return;
-        }
-        if a >> 24 == 4 {
-            return self.0.io_escribir16(1, a, v);
-        }
-        self.0.escribir_byte7(a, v as u8);
-        self.0.escribir_byte7(a + 1, (v >> 8) as u8);
-    }
-    #[inline]
-    fn escribir32(&mut self, a: u32, v: u32) {
-        let a = a & !3;
-        self.0.escr = self.0.escr.wrapping_add(1);
-        let p = pag!(self.0.pag7e, a);
-        if p != 0 {
-            unsafe { std::ptr::write_unaligned((p + (a & 0xFFF) as usize) as *mut u32, v.to_le()) };
-            return;
-        }
-        if a >> 24 == 4 {
-            return self.0.io_escribir32(1, a, v);
-        }
-        self.escribir16(a, v as u16);
-        self.escribir16(a + 2, (v >> 16) as u16);
-    }
+    leer_codigo!(1);
+    accesos!(pag7l, pag7e);
     fn swi(&mut self, cpu: &mut crate::Cpu, n: u8) -> bool {
         crate::bios::llamar(self, cpu, n, false, 0x0380_FFF8, 0)
     }
