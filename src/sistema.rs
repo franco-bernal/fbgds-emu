@@ -83,6 +83,8 @@ pub struct Sistema {
     pub hd_b: Vec<u32>,
     pub tex_slot: [u32; 4],
     pub tex_pal: [u32; 8],
+    /// sube cuando cambia qué bancos hay en las texturas: mientras están ahí el procesador no puede escribirlos
+    pub tex_version: u32,
     pub pag_arm7: [u32; 16],
     // interrupciones
     pub ime: [u32; 2],
@@ -187,6 +189,7 @@ impl Sistema {
             hd_b: Vec::new(),
             tex_slot: [u32::MAX; 4],
             tex_pal: [u32::MAX; 8],
+            tex_version: 0,
             pag_arm7: [u32::MAX; 16],
             ime: [0; 2],
             ie: [0; 2],
@@ -274,6 +277,7 @@ impl Sistema {
     // ------------------------------------------------------------------ VRAM
     /// Recalcula las tablas de páginas de VRAM tras cambiar un VRAMCNT.
     pub fn remapear_vram(&mut self) {
+        let antes = (self.tex_slot, self.tex_pal);
         self.pag_bg_a = [u32::MAX; 32];
         self.pag_obj_a = [u32::MAX; 16];
         self.pag_bg_b = [u32::MAX; 8];
@@ -364,6 +368,9 @@ impl Sistema {
                     _ => {}
                 }
             }
+        }
+        if antes != (self.tex_slot, self.tex_pal) {
+            self.tex_version = self.tex_version.wrapping_add(1);
         }
     }
 

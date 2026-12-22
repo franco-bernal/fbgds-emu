@@ -39,11 +39,13 @@ pub struct Malla {
     /// lo que se suma al 3D en cada píxel: color del 2D (y de los fundidos) y, en el alfa, cuánto del 3D queda tapado.
     /// Color final = capa.rgb + (1 - capa.a) × 3D
     pub capa: Vec<u32>,
-    conocidas: HashMap<u64, u32>,
-    del_cuadro: HashMap<(u32, u32), u32>,
+    /// número de textura y si tiene téxeles vacíos de verdad
+    conocidas: HashMap<u64, (u32, bool)>,
+    del_cuadro: HashMap<(u32, u32), (u32, bool)>,
     siguiente: u32,
     primera: u32,
     serie: u32,
+    version: u32,
 }
 
 #[inline]
@@ -123,7 +125,7 @@ impl Malla {
     fn textura(&mut self, mem: &MemTex, p: &Poligono) -> u32 {
         let clave = (p.tex & 0x3FFF_FFFF, p.pal);
         if let Some(&t) = self.del_cuadro.get(&clave) {
-            return t;
+            return t.0;
         }
         let h = Self::huella(mem, p);
         let id = match self.conocidas.get(&h) {
@@ -131,28 +133,40 @@ impl Malla {
             None => {
                 let t = self.siguiente;
                 self.siguiente += 1;
-                self.conocidas.insert(h, t);
+                let mut huecos = false;
                 let (w, a) = (8u32 << ((p.tex >> 20) & 7), 8u32 << ((p.tex >> 23) & 7));
                 self.tex_info.extend_from_slice(&[t, w, a, self.tex_datos.len() as u32, (p.tex >> 16) & 15]);
                 self.tex_datos.reserve((w * a * 4) as usize);
                 for y in 0..a {
                     for x in 0..w {
                         let (r, g, b, al) = muestrear(mem, p, x as f32 + 0.5, y as f32 + 0.5);
+                        huecos |= al == 0;
                         self.tex_datos.extend_from_slice(&[r as u8, g as u8, b as u8, (al * 255 / 31) as u8]);
                     }
                 }
-                t
+                self.conocidas.insert(h, (t, huecos));
+                (t, huecos)
             }
         };
         self.del_cuadro.insert(clave, id);
-        id
+        id.0
+    }
+
+    /// Si la textura del polígono (ya exportada) deja ver a través de algún téxel.
+    pub fn tiene_huecos(&self, p: &Poligono) -> bool {
+        self.del_cuadro.get(&(p.tex & 0x3FFF_FFFF, p.pal)).map_or(true, |t| t.1)
     }
 
     /// Prepara la escena: primero los opacos y después los translúcidos y las sombras, en el orden del juego.
-    pub fn exportar(&mut self, lista: &[Poligono], mem: &MemTex, texturas: bool, info: Vec<u32>) {
-        self.del_cuadro.clear();
+    pub fn exportar(&mut self, lista: &[Poligono], mem: &MemTex, texturas: bool, info: Vec<u32>, version: u32) {
+        // sin cambios en los bancos de texturas, lo reconocido en el cuadro anterior sigue valiendo
+        if self.version != version {
+            self.version = version;
+            self.del_cuadro.clear();
+        }
         if self.conocidas.len() > MAX_TEXTURAS {
             self.conocidas.clear();
+            self.del_cuadro.clear();
             self.primera = self.siguiente;
         }
         let mut e = std::mem::take(&mut self.nueva);

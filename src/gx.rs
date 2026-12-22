@@ -6,6 +6,9 @@
 
 pub const ANCHO: usize = 256;
 pub const ALTO: usize = 192;
+/// Marca de «aquí hay 3D» cuando el color lo pone la GPU: negro con alfa 1, distinto de cualquier color del 2D (alfa 255).
+/// Al ser negro, lo que el compositor le mezcle encima queda ya separado del 3D.
+pub const CUBIERTO: u32 = 0x0100_0000;
 
 type Mat = [f32; 16]; // columna mayor: m[col * 4 + fila]
 
@@ -82,6 +85,8 @@ pub struct Poligono {
 pub struct MemTex<'a> {
     pub vram: &'a [u8],
     pub slot: [u32; 4],   // desplazamiento en `vram` de cada ranura de 128 KB (u32::MAX = sin asignar)
+    /// cambia cada vez que el procesador pudo tocar los bancos de texturas o su paleta
+    pub version: u32,
     pub paleta: [u32; 8], // idem para las páginas de 16 KB de la paleta de texturas
 }
 
@@ -160,6 +165,12 @@ pub struct Gx {
     pub swap_listo: bool,
     pub caja_ok: bool,
     pub panoramico: bool,
+    /// Con la GPU dibujando, `fb` solo marca dónde hay 3D (valor `CUBIERTO`), sin color ni profundidad.
+    en_cobertura: bool,
+    /// cuadros durante los que hay que dibujar completo porque el juego capturó la pantalla hace poco
+    pub completo: u32,
+    retenida: Vec<Poligono>,
+    regs_retenidos: (u32, u32),
     pub swap_pendiente: bool,
     pub swap_param: u32,
     pub fb: Vec<u32>,
@@ -290,6 +301,10 @@ impl Gx {
             swap_listo: false,
             caja_ok: false,
             panoramico: false,
+            en_cobertura: false,
+            completo: 0,
+            retenida: Vec::new(),
+            regs_retenidos: (0, 0),
             swap_pendiente: false,
             swap_param: 0,
             fb: vec![0; ANCHO * ALTO],
@@ -903,6 +918,105 @@ impl Gx {
         self.niebla_tab[33] = t(31);
     }
 
+    /// Si la última escena solo marcó la cobertura, la dibuja completa (el juego va a capturar la pantalla o se apagó la GPU).
+    pub fn completar(&mut self, mem: &MemTex) {
+        if !self.en_cobertura {
+            return;
+        }
+        let retenida = std::mem::take(&mut self.retenida);
+        let en_curso = std::mem::replace(&mut self.lista, retenida);
+        let activa = std::mem::replace(&mut self.malla.activa, false);
+        let (d3, cc) = self.regs_retenidos;
+        self.renderizar(mem, d3, cc);
+        self.malla.activa = activa;
+        self.lista = en_curso;
+    }
+
+    /// Marca en `fb` los píxeles donde habrá 3D. Si el fondo del 3D es opaco son todos y no se recorre nada.
+    fn cubrir(&mut self, mem: &MemTex, opaco: bool, texturas: bool) {
+        self.fb.fill(if opaco { CUBIERTO } else { 0 });
+        if opaco {
+            return;
+        }
+        // píxeles que faltan por fila: las filas completas se saltan (lo normal es que unos pocos polígonos cubran casi todo)
+        let mut faltan = [ANCHO as u16; ALTO];
+        let mut total = (ANCHO * ALTO) as u32;
+        // primero los polígonos llenos, que no necesitan mirar la textura
+        for con_huecos in [false, true] {
+            for p in &self.lista {
+                if (p.attr >> 16) & 31 == 0 || (p.attr >> 4) & 3 == 3 {
+                    continue;
+                }
+                let calada = texturas && (p.tex >> 26) & 7 != 0 && self.malla.tiene_huecos(p);
+                if calada != con_huecos {
+                    continue;
+                }
+                for k in 1..p.n - 1 {
+                    let (a, b, c) = (&p.v[0], &p.v[k], &p.v[k + 1]);
+                    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+                    if !(area.abs() >= 1e-6) {
+                        continue;
+                    }
+                    let inv = 1.0 / area;
+                    let y0 = a.y.min(b.y).min(c.y).floor().max(0.0) as usize;
+                    let y1 = a.y.max(b.y).max(c.y).ceil().clamp(0.0, ALTO as f32) as usize;
+                    let xmin = a.x.min(b.x).min(c.x).max(0.0);
+                    let xmax = a.x.max(b.x).max(c.x).min(ANCHO as f32);
+                    let (d0, d1) = ((b.y - c.y) * inv, (c.y - a.y) * inv);
+                    for y in y0..y1 {
+                        if faltan[y] == 0 {
+                            continue;
+                        }
+                        let py = y as f32 + 0.5;
+                        let e0 = (b.x * (c.y - py) - c.x * (b.y - py)) * inv;
+                        let e1 = (c.x * (a.y - py) - a.x * (c.y - py)) * inv;
+                        // tramo de la fila dentro de los tres bordes
+                        let (mut lo, mut hi) = (xmin, xmax);
+                        for (e, d) in [(e0, d0), (e1, d1), (1.0 - e0 - e1, -(d0 + d1))] {
+                            if d.abs() < 1e-9 {
+                                if e < -1e-4 {
+                                    hi = -1.0;
+                                }
+                            } else if d > 0.0 {
+                                lo = lo.max((-1e-4 - e) / d);
+                            } else {
+                                hi = hi.min((-1e-4 - e) / d);
+                            }
+                        }
+                        if !(lo <= hi) {
+                            continue;
+                        }
+                        let x0 = (lo - 0.5).ceil().max(0.0) as usize;
+                        let x1 = ((hi - 0.5).floor() + 1.0).clamp(0.0, ANCHO as f32) as usize;
+                        for x in x0..x1 {
+                            let i = y * ANCHO + x;
+                            if self.fb[i] != 0 {
+                                continue;
+                            }
+                            if calada {
+                                let px = x as f32 + 0.5;
+                                let (w0, w1) = (e0 + d0 * px, e1 + d1 * px);
+                                let w2 = 1.0 - w0 - w1;
+                                let iw = w0 * a.iw + w1 * b.iw + w2 * c.iw;
+                                let s = (w0 * a.s * a.iw + w1 * b.s * b.iw + w2 * c.s * c.iw) / iw;
+                                let t = (w0 * a.t * a.iw + w1 * b.t * b.iw + w2 * c.t * c.iw) / iw;
+                                if muestrear(mem, p, s, t).3 == 0 {
+                                    continue;
+                                }
+                            }
+                            self.fb[i] = CUBIERTO;
+                            faltan[y] -= 1;
+                            total -= 1;
+                        }
+                    }
+                    if total == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn renderizar(&mut self, mem: &MemTex, disp3dcnt: u32, clear_color: u32) {
         self.d3 = disp3dcnt;
         if self.esc > 1 {
@@ -926,6 +1040,39 @@ impl Gx {
             let mz = |c: u32, f: u32| (c * (128 - d) + f * d) / 128;
             fondo = 0xFF00_0000 | mz((fondo >> 16) & 255, fb_) << 16 | mz((fondo >> 8) & 255, fg) << 8 | mz(fondo & 255, fr);
         }
+        if self.malla.activa {
+            let mut info = vec![0u32; 86];
+            info[2] = fondo;
+            info[3] = disp3dcnt;
+            info[5] = self.niebla_col.0 | self.niebla_col.1 << 8 | self.niebla_col.2 << 16;
+            info[6] = self.niebla_desp.to_bits();
+            info[8..16].copy_from_slice(&self.borde_col);
+            for i in 0..32 {
+                let c = self.toon[i];
+                info[16 + i] = c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16;
+            }
+            for i in 0..34 {
+                info[48 + i] = self.niebla_tab[i] as u32;
+            }
+            for i in 0..3 {
+                info[82 + i] = self.luz_ppal.0[i].to_bits();
+            }
+            let (r, g, b) = c555(self.luz_ppal.1 as u16);
+            info[85] = r | g << 8 | b << 16;
+            self.malla.exportar(&self.lista, mem, disp3dcnt & 1 != 0, info, mem.version);
+        }
+        if self.malla.activa && self.esc == 1 {
+            if self.completo == 0 {
+                self.cubrir(mem, fondo != 0, disp3dcnt & 1 != 0);
+                self.regs_retenidos = (disp3dcnt, clear_color);
+                std::mem::swap(&mut self.retenida, &mut self.lista);
+                self.lista.clear();
+                self.en_cobertura = true;
+                return;
+            }
+            self.completo -= 1;
+        }
+        self.en_cobertura = false;
         for p in self.fb.iter_mut() {
             *p = fondo;
         }
@@ -975,27 +1122,6 @@ impl Gx {
             }
         }
         self.lista.clear();
-        if self.malla.activa {
-            let mut info = vec![0u32; 86];
-            info[2] = fondo;
-            info[3] = disp3dcnt;
-            info[5] = self.niebla_col.0 | self.niebla_col.1 << 8 | self.niebla_col.2 << 16;
-            info[6] = self.niebla_desp.to_bits();
-            info[8..16].copy_from_slice(&self.borde_col);
-            for i in 0..32 {
-                let c = self.toon[i];
-                info[16 + i] = c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16;
-            }
-            for i in 0..34 {
-                info[48 + i] = self.niebla_tab[i] as u32;
-            }
-            for i in 0..3 {
-                info[82 + i] = self.luz_ppal.0[i].to_bits();
-            }
-            let (r, g, b) = c555(self.luz_ppal.1 as u16);
-            info[85] = r | g << 8 | b << 16;
-            self.malla.exportar(&lista, mem, texturas, info);
-        }
         if con_bordes {
             self.pasada_bordes(disp3dcnt & 0x20 != 0, disp3dcnt & 0x10 != 0);
         }

@@ -122,6 +122,9 @@ pub extern "C" fn ds_filtro_imagen(arriba: u32) -> *const u8 {
 #[no_mangle]
 pub extern "C" fn ds_gpu(on: u32) {
     if let Some(n) = m() {
+        if on == 0 {
+            n.sis.gx_completar();
+        }
         n.sis.gx.malla.activar(on != 0);
     }
 }

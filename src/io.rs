@@ -145,6 +145,12 @@ impl Sistema {
         }
     }
 
+    /// Dibuja completa la escena que solo tenía marcada la cobertura (ver `Gx::completar`).
+    pub fn gx_completar(&mut self) {
+        let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal, version: self.tex_version };
+        self.gx.completar(&mem);
+    }
+
     /// Al empezar el VBlank se dibuja la escena que pidió el juego con SWAP_BUFFERS.
     pub fn gx_vblank(&mut self) {
         if (self.gx.esc > 1 || !self.hd_a.is_empty()) && !self.sin_dibujo {
@@ -160,7 +166,7 @@ impl Sistema {
             return; // queda pendiente para el próximo cuadro que se dibuje
         }
         let guardada = self.gx.sacar_swap();
-        let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal };
+        let mem = crate::gx::MemTex { vram: &self.vram, slot: self.tex_slot, paleta: self.tex_pal, version: self.tex_version };
         let d3 = u32::from_le_bytes([self.io9[0x60], self.io9[0x61], self.io9[0x62], self.io9[0x63]]);
         let cc = u32::from_le_bytes([self.io9[0x350], self.io9[0x351], self.io9[0x352], self.io9[0x353]]);
         #[cfg(not(target_arch = "wasm32"))]

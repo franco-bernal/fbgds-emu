@@ -104,6 +104,11 @@ impl Sistema {
             self.reconstruir_paletas();
         }
         if !self.sin_dibujo {
+            if y == 0 && self.gx.malla.activa && self.reg32(0, 0x64) & 0x8000_0000 != 0 {
+                // el juego va a guardar la pantalla: necesita los colores del 3D de verdad
+                self.gx_completar();
+                self.gx.completo = 60;
+            }
             for motor in 0..2 {
                 self.linea_motor(motor, y);
             }
