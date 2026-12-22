@@ -159,6 +159,7 @@ pub struct Gx {
     lista_swap: Vec<Poligono>,
     pub swap_listo: bool,
     pub caja_ok: bool,
+    pub panoramico: bool,
     pub swap_pendiente: bool,
     pub swap_param: u32,
     pub fb: Vec<u32>,
@@ -288,6 +289,7 @@ impl Gx {
             lista_swap: Vec::new(),
             swap_listo: false,
             caja_ok: false,
+            panoramico: false,
             swap_pendiente: false,
             swap_param: 0,
             fb: vec![0; ANCHO * ALTO],
@@ -634,12 +636,14 @@ impl Gx {
         }
         const CARAS: [[usize; 4]; 6] = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
         self.caja_ok = false;
+        // en panorámico se ve más mundo a los lados: el juego no debe descartar lo que ahora entra en pantalla
+        let k = if self.panoramico { 1.7 } else { 1.0 };
         for cara in CARAS {
             let mut a: Vec<Cv> = cara.iter().map(|&i| e[i]).collect();
             a = recortar(&a, |v| v.z + v.w);
             a = recortar(&a, |v| v.w - v.z);
-            a = recortar(&a, |v| v.x + v.w);
-            a = recortar(&a, |v| v.w - v.x);
+            a = recortar(&a, |v| v.x + v.w * k);
+            a = recortar(&a, |v| v.w * k - v.x);
             a = recortar(&a, |v| v.y + v.w);
             a = recortar(&a, |v| v.w - v.y);
             if a.len() >= 3 { self.caja_ok = true; return; }

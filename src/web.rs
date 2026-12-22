@@ -125,6 +125,13 @@ pub extern "C" fn ds_gpu(on: u32) {
         n.sis.gx.malla.activar(on != 0);
     }
 }
+/// Panorámico (1/0): el juego conserva los objetos que quedan a los lados del cuadro original.
+#[no_mangle]
+pub extern "C" fn ds_panoramico(on: u32) {
+    if let Some(n) = m() {
+        n.sis.gx.panoramico = on != 0;
+    }
+}
 /// Datos de la escena visible: 0 vértices, 1 lotes, 2 información, 3 texturas nuevas (tabla), 4 sus datos, 5 máscara del 3D, 6 capa que se suma al 3D.
 #[no_mangle]
 pub extern "C" fn ds_gpu_ptr(que: u32) -> *const u8 {
