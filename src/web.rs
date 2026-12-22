@@ -100,12 +100,13 @@ pub extern "C" fn ds_hd(e: u32) {
     }
 }
 /// Activa (1) o apaga (0) las imágenes ampliadas ×2 con suavizado de píxeles (512×384, una por pantalla).
+/// Con 2 solo se amplía la del motor A, la única con 3D: para cuando la GPU escala el dibujo 2D.
 #[no_mangle]
 pub extern "C" fn ds_filtro(on: u32) {
     if let Some(n) = m() {
         let tam = if on != 0 { 512 * 384 } else { 0 };
         n.sis.hd_a = vec![0; tam];
-        n.sis.hd_b = vec![0; tam];
+        n.sis.hd_b = vec![0; if on == 2 { 0 } else { tam }];
     }
 }
 /// Imagen ampliada de la pantalla de arriba (1) o de abajo (0), o nulo si el filtro está apagado.

@@ -724,6 +724,9 @@ impl Sistema {
     }
 }
 
+/// En la imagen ampliada, alfa 254 marca los píxeles que vienen del 3D en alta definición (el resto lleva 255).
+const MARCA_3D: u32 = 0xFEFF_FFFF;
+
 /// Amplía una pantalla de 256×192 a 512×384 con EPX (suaviza las diagonales del arte de píxeles sin difuminar).
 /// `tresd` = (3D nativo, 3D en alta definición): donde la imagen coincide con el 3D nativo se usa el de alta definición.
 fn ampliar(src: &[u32], dst: &mut [u32], tresd: Option<(&[u32], &[u32])>) {
@@ -743,7 +746,7 @@ fn ampliar(src: &[u32], dst: &mut [u32], tresd: Option<(&[u32], &[u32])>) {
                 for k in 0..4 {
                     let p = o + (k >> 1) * w + (k & 1);
                     dst[p] = if h[p] != 0 {
-                        h[p]
+                        h[p] & MARCA_3D
                     } else {
                         // Contorno del modelo: este subpíxel no lo cubre el 3D, así que asoma lo que hay detrás,
                         // tomado del vecino de ese lado que no tiene 3D.
@@ -776,7 +779,7 @@ fn ampliar(src: &[u32], dst: &mut [u32], tresd: Option<(&[u32], &[u32])>) {
                     for k in 1..4 {
                         let p = o + (k >> 1) * w + (k & 1);
                         if h[p] != 0 {
-                            dst[p] = h[p];
+                            dst[p] = h[p] & MARCA_3D;
                         }
                     }
                 }
