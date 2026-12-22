@@ -9,6 +9,7 @@ mod boot;
 mod cart;
 mod cpu;
 pub mod gx;
+pub mod malla;
 mod io;
 mod rtc;
 pub mod sistema;

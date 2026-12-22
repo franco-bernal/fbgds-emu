@@ -55,25 +55,25 @@ struct Cv {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Sv {
-    x: f32,
-    y: f32,
-    z: f32,
-    iw: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    s: f32,
-    t: f32,
+pub struct Sv {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub iw: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub s: f32,
+    pub t: f32,
 }
 
 #[derive(Clone)]
 pub struct Poligono {
-    n: usize,
-    v: [Sv; 10],
-    attr: u32,
-    tex: u32,
-    pal: u32,
+    pub n: usize,
+    pub v: [Sv; 10],
+    pub attr: u32,
+    pub tex: u32,
+    pub pal: u32,
 }
 
 /// Acceso a la memoria de vídeo para las texturas.
@@ -84,18 +84,18 @@ pub struct MemTex<'a> {
 }
 
 impl<'a> MemTex<'a> {
-    fn byte(&self, a: u32) -> u8 {
+    pub fn byte(&self, a: u32) -> u8 {
         let s = self.slot[((a >> 17) & 3) as usize];
         if s == u32::MAX {
             return 0;
         }
         self.vram.get(s as usize + (a & 0x1FFFF) as usize).copied().unwrap_or(0)
     }
-    fn media(&self, a: u32) -> u16 {
+    pub fn media(&self, a: u32) -> u16 {
         self.byte(a) as u16 | (self.byte(a + 1) as u16) << 8
     }
     #[inline(always)]
-    fn pal(&self, a: u32) -> u16 {
+    pub fn pal(&self, a: u32) -> u16 {
         let p = self.paleta[((a >> 14) & 7) as usize];
         if p == u32::MAX {
             return 0;
@@ -169,6 +169,8 @@ pub struct Gx {
     w: usize,
     h: usize,
     pub fbh: Vec<u32>,
+    /// escena para la GPU (solo si está activa)
+    pub malla: crate::malla::Malla,
     /// efectos de pantalla: borde/suavizado (id de polígono opaco por píxel), toon y niebla
     eb: Vec<u8>,
     ed: Vec<(u32, u32)>,
@@ -292,6 +294,7 @@ impl Gx {
             w: ANCHO,
             h: ALTO,
             fbh: Vec::new(),
+            malla: Default::default(),
             eb: vec![0; ANCHO * ALTO],
             ed: Vec::new(),
             d3: 0,
@@ -954,7 +957,22 @@ impl Gx {
             }
         }
         self.lista.clear();
-        let _ = &lista;
+        if self.malla.activa {
+            let mut info = vec![0u32; 82];
+            info[2] = fondo;
+            info[3] = disp3dcnt;
+            info[5] = self.niebla_col.0 | self.niebla_col.1 << 8 | self.niebla_col.2 << 16;
+            info[6] = self.niebla_desp.to_bits();
+            info[8..16].copy_from_slice(&self.borde_col);
+            for i in 0..32 {
+                let c = self.toon[i];
+                info[16 + i] = c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16;
+            }
+            for i in 0..34 {
+                info[48 + i] = self.niebla_tab[i] as u32;
+            }
+            self.malla.exportar(&lista, mem, texturas, info);
+        }
         if con_bordes {
             self.pasada_bordes(disp3dcnt & 0x20 != 0, disp3dcnt & 0x10 != 0);
         }
@@ -1434,7 +1452,7 @@ fn c555(c: u16) -> (u32, u32, u32) {
 }
 
 /// Devuelve (R, G, B, alfa 0..31) del texel en (s, t) (en texeles).
-fn muestrear(mem: &MemTex, p: &Poligono, s: f32, t: f32) -> (u32, u32, u32, u32) {
+pub fn muestrear(mem: &MemTex, p: &Poligono, s: f32, t: f32) -> (u32, u32, u32, u32) {
     let ancho = 8i32 << ((p.tex >> 20) & 7);
     let alto = 8i32 << ((p.tex >> 23) & 7);
     let u = ajustar(s.floor() as i32, ancho, p.tex & 0x10000 != 0, p.tex & 0x40000 != 0);

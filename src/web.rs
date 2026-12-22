@@ -100,13 +100,12 @@ pub extern "C" fn ds_hd(e: u32) {
     }
 }
 /// Activa (1) o apaga (0) las imágenes ampliadas ×2 con suavizado de píxeles (512×384, una por pantalla).
-/// Con 2 solo se amplía la del motor A, la única con 3D: para cuando la GPU escala el dibujo 2D.
 #[no_mangle]
 pub extern "C" fn ds_filtro(on: u32) {
     if let Some(n) = m() {
         let tam = if on != 0 { 512 * 384 } else { 0 };
         n.sis.hd_a = vec![0; tam];
-        n.sis.hd_b = vec![0; if on == 2 { 0 } else { tam }];
+        n.sis.hd_b = vec![0; tam];
     }
 }
 /// Imagen ampliada de la pantalla de arriba (1) o de abajo (0), o nulo si el filtro está apagado.
@@ -118,6 +117,48 @@ pub extern "C" fn ds_filtro_imagen(arriba: u32) -> *const u8 {
         if v.is_empty() { std::ptr::null() } else { v.as_ptr() as *const u8 }
     })
     .unwrap_or(std::ptr::null())
+}
+/// Activa (1) o apaga (0) la exportación de la escena 3D para dibujarla en la GPU.
+#[no_mangle]
+pub extern "C" fn ds_gpu(on: u32) {
+    if let Some(n) = m() {
+        n.sis.gx.malla.activar(on != 0);
+    }
+}
+/// Datos de la escena visible: 0 vértices, 1 lotes, 2 información, 3 texturas nuevas (tabla), 4 sus datos, 5 máscara del 3D.
+#[no_mangle]
+pub extern "C" fn ds_gpu_ptr(que: u32) -> *const u8 {
+    m().map(|n| {
+        let g = &n.sis.gx.malla;
+        match que {
+            0 => g.visible.verts.as_ptr() as *const u8,
+            1 => g.visible.lotes.as_ptr() as *const u8,
+            2 if !g.visible.info.is_empty() => g.visible.info.as_ptr() as *const u8,
+            3 => g.tex_info.as_ptr() as *const u8,
+            4 => g.tex_datos.as_ptr(),
+            5 => g.mascara.as_ptr(),
+            _ => std::ptr::null(),
+        }
+    })
+    .unwrap_or(std::ptr::null())
+}
+/// Cantidad de texturas nuevas pendientes de copiar.
+#[no_mangle]
+pub extern "C" fn ds_gpu_texturas() -> u32 {
+    m().map(|n| (n.sis.gx.malla.tex_info.len() / crate::malla::POR_TEXTURA) as u32).unwrap_or(0)
+}
+/// El navegador ya copió las texturas nuevas.
+#[no_mangle]
+pub extern "C" fn ds_gpu_texturas_listas() {
+    if let Some(n) = m() {
+        n.sis.gx.malla.tex_info.clear();
+        n.sis.gx.malla.tex_datos.clear();
+    }
+}
+/// 1 si la pantalla de arriba es la del motor A (la que lleva el 3D).
+#[no_mangle]
+pub extern "C" fn ds_a_arriba() -> u32 {
+    m().map(|n| n.a_arriba() as u32).unwrap_or(1)
 }
 #[no_mangle]
 pub extern "C" fn ds_ancho() -> u32 {
