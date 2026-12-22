@@ -6,8 +6,8 @@
 use crate::gx::{muestrear, MemTex, Poligono};
 use std::collections::HashMap;
 
-/// Números por vértice: x, y (píxeles nativos), z (-1..1), 1/w, r, g, b (0..1), s, t (téxeles).
-pub const POR_VERTICE: usize = 9;
+/// Números por vértice: x, y (píxeles nativos), z (-1..1), 1/w, r, g, b (0..1), s, t (téxeles), normal (0,0,0 si no usa luces).
+pub const POR_VERTICE: usize = 12;
 /// Enteros por lote: primer vértice, cantidad, textura (0 = sin), atributos, formato de textura, ancho, alto, pasada.
 pub const POR_LOTE: usize = 8;
 /// Enteros por textura nueva: número, ancho, alto, posición en `tex_datos` (bytes), envoltura (bits 0-3: repite s/t, espejo s/t).
@@ -20,7 +20,8 @@ pub struct Escena {
     pub verts: Vec<f32>,
     pub lotes: Vec<u32>,
     /// 0 vértices, 1 lotes, 2 fondo, 3 DISP3DCNT, 4 primera textura vigente, 5 color de niebla, 6 inicio de niebla (f32),
-    /// 7 número de escena, 8-15 bordes, 16-47 toon, 48-81 tabla de niebla
+    /// 7 número de escena, 8-15 bordes, 16-47 toon, 48-81 tabla de niebla,
+    /// 82-84 dirección de la luz principal (f32), 85 su color
     pub info: Vec<u32>,
 }
 
@@ -33,8 +34,11 @@ pub struct Malla {
     pub visible: Escena,
     pub tex_info: Vec<u32>,
     pub tex_datos: Vec<u8>,
-    /// por píxel de la pantalla del motor A: 1 = se ve el 3D, 2 = el 2D lo tapa, 0 = ahí no hay 3D
+    /// por píxel de la pantalla del motor A: 1 = se ve el 3D (entero o en parte), 2 = el 2D lo tapa, 0 = ahí no hay 3D
     pub mascara: Vec<u8>,
+    /// lo que se suma al 3D en cada píxel: color del 2D (y de los fundidos) y, en el alfa, cuánto del 3D queda tapado.
+    /// Color final = capa.rgb + (1 - capa.a) × 3D
+    pub capa: Vec<u32>,
     conocidas: HashMap<u64, u32>,
     del_cuadro: HashMap<(u32, u32), u32>,
     siguiente: u32,
@@ -75,6 +79,7 @@ impl Malla {
         *self = Malla { activa: si, siguiente: sig, primera: sig, serie: self.serie, ..Malla::default() };
         if si {
             self.mascara = vec![0; crate::gx::ANCHO * crate::gx::ALTO];
+            self.capa = vec![0; crate::gx::ANCHO * crate::gx::ALTO];
         }
     }
 
@@ -179,7 +184,7 @@ impl Malla {
                 }
                 for i in 1..p.n - 1 {
                     for v in [&p.v[0], &p.v[i], &p.v[i + 1]] {
-                        e.verts.extend_from_slice(&[v.x, v.y, v.z, v.iw, v.r / 31.0, v.g / 31.0, v.b / 31.0, v.s, v.t]);
+                        e.verts.extend_from_slice(&[v.x, v.y, v.z, v.iw, v.r / 31.0, v.g / 31.0, v.b / 31.0, v.s, v.t, v.n[0], v.n[1], v.n[2]]);
                     }
                 }
                 let nl = e.lotes.len();
@@ -196,14 +201,33 @@ impl Malla {
         self.hay_nueva = true;
     }
 
-    /// Al terminar un cuadro: la escena anterior pasa a ser la visible y se anota dónde se ve el 3D.
-    pub fn cerrar_cuadro(&mut self, pantalla: &[u32], tresd: &[u32]) {
+    /// Separa una línea ya compuesta en «parte del 3D» y «el resto». `queda` (0..16) es lo que deja pasar el brillo maestro.
+    pub fn linea(&mut self, y: usize, pantalla: &[u32], tresd: &[u32], peso: &[u8], queda: u32) {
+        let n = crate::gx::ANCHO;
+        for x in 0..n {
+            let (c, t) = (pantalla[x], tresd[x]);
+            let g = peso[x] as u32 * queda; // 0..256
+            let i = y * n + x;
+            self.mascara[i] = if t == 0 { 0 } else if g > 0 { 1 } else { 2 };
+            self.capa[i] = if t == 0 || g == 0 {
+                c | 0xFF00_0000
+            } else {
+                let r = |s: u32| (((c >> s) & 255) as i32 - (((t >> s) & 255) * g / 256) as i32).max(0) as u32;
+                // con el 3D entero el resto es cero; el redondeo de los fundidos (1 o 2 niveles) se descarta
+                let k = if g == 256 { 0 } else { r(0) | r(8) << 8 | r(16) << 16 };
+                (255 - (g * 255 / 256)) << 24 | k
+            };
+            if g == 256 && t != 0 {
+                self.capa[i] = 0;
+            }
+        }
+    }
+
+    /// Al terminar un cuadro: la escena anterior pasa a ser la visible.
+    pub fn cerrar_cuadro(&mut self) {
         if self.hay_nueva {
             std::mem::swap(&mut self.nueva, &mut self.visible);
             self.hay_nueva = false;
-        }
-        for ((m, &c), &t) in self.mascara.iter_mut().zip(pantalla).zip(tresd) {
-            *m = if t == 0 { 0 } else if t == c { 1 } else { 2 };
         }
     }
 }

@@ -52,6 +52,7 @@ struct Cv {
     b: f32,
     s: f32,
     t: f32,
+    n: [f32; 3],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,6 +66,7 @@ pub struct Sv {
     pub b: f32,
     pub s: f32,
     pub t: f32,
+    pub n: [f32; 3],
 }
 
 #[derive(Clone)]
@@ -127,6 +129,9 @@ pub struct Gx {
     clip_sucia: bool,
     // atributos
     color: [f32; 3],
+    /// normal vigente en coordenadas de cámara (cero si el color se fijó a mano) y luz principal de la escena
+    nrm: [f32; 3],
+    luz_ppal: ([f32; 3], u32),
     s: f32,
     t: f32,
     attr_pend: u32,
@@ -257,6 +262,8 @@ impl Gx {
             clip: identidad(),
             clip_sucia: true,
             color: [31.0; 3],
+            nrm: [0.0; 3],
+            luz_ppal: ([0.0; 3], 0),
             s: 0.0,
             t: 0.0,
             attr_pend: 0,
@@ -495,6 +502,7 @@ impl Gx {
             }
             0x20 => {
                 self.color = bgr_a_rgb(p[0]);
+                self.nrm = [0.0; 3];
             }
             0x21 => self.normal(p[0]),
             0x22 => {
@@ -552,6 +560,7 @@ impl Gx {
                 self.amb = (p[0] >> 16) & 0x7FFF;
                 if p[0] & 0x8000 != 0 {
                     self.color = bgr_a_rgb(self.dif);
+                    self.nrm = [0.0; 3];
                 }
             }
             0x31 => {
@@ -662,6 +671,9 @@ impl Gx {
             n[0] * m[1] + n[1] * m[5] + n[2] * m[9],
             n[0] * m[2] + n[1] * m[6] + n[2] * m[10],
         ];
+        self.nrm = nn;
+        let l0 = (self.attr_pend & 0xF).trailing_zeros() as usize;
+        self.luz_ppal = (self.luz_dir[l0], self.luz_col[l0]);
         let emi = bgr_a_rgb(self.emi);
         let dif = bgr_a_rgb(self.dif);
         let amb = bgr_a_rgb(self.amb);
@@ -723,6 +735,7 @@ impl Gx {
             b: self.color[2],
             s: self.s,
             t: self.t,
+            n: self.nrm,
         };
         self.cola.push(cv);
         self.n_verts += 1;
@@ -791,6 +804,7 @@ impl Gx {
                 b: c.b,
                 s: c.s,
                 t: c.t,
+                n: c.n,
             };
         }
         let n = a.len().min(10);
@@ -958,7 +972,7 @@ impl Gx {
         }
         self.lista.clear();
         if self.malla.activa {
-            let mut info = vec![0u32; 82];
+            let mut info = vec![0u32; 86];
             info[2] = fondo;
             info[3] = disp3dcnt;
             info[5] = self.niebla_col.0 | self.niebla_col.1 << 8 | self.niebla_col.2 << 16;
@@ -971,6 +985,11 @@ impl Gx {
             for i in 0..34 {
                 info[48 + i] = self.niebla_tab[i] as u32;
             }
+            for i in 0..3 {
+                info[82 + i] = self.luz_ppal.0[i].to_bits();
+            }
+            let (r, g, b) = c555(self.luz_ppal.1 as u16);
+            info[85] = r | g << 8 | b << 16;
             self.malla.exportar(&lista, mem, texturas, info);
         }
         if con_bordes {
@@ -1438,7 +1457,7 @@ fn recortar(poli: &[Cv], d: impl Fn(&Cv) -> f32) -> Vec<Cv> {
         if (da >= 0.0) != (db >= 0.0) {
             let t = da / (da - db);
             let l = |x: f32, y: f32| x + (y - x) * t;
-            sal.push(Cv { x: l(a.x, b.x), y: l(a.y, b.y), z: l(a.z, b.z), w: l(a.w, b.w), r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), s: l(a.s, b.s), t: l(a.t, b.t) });
+            sal.push(Cv { x: l(a.x, b.x), y: l(a.y, b.y), z: l(a.z, b.z), w: l(a.w, b.w), r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), s: l(a.s, b.s), t: l(a.t, b.t), n: [l(a.n[0], b.n[0]), l(a.n[1], b.n[1]), l(a.n[2], b.n[2])] });
         }
     }
     sal

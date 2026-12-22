@@ -151,7 +151,7 @@ impl Sistema {
             self.componer_hd();
         }
         if self.gx.malla.activa && !self.sin_dibujo {
-            self.gx.malla.cerrar_cuadro(&self.video.a, &self.gx.fb);
+            self.gx.malla.cerrar_cuadro();
         }
         if !self.gx.swap_listo {
             return;

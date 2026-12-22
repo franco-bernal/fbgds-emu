@@ -125,7 +125,7 @@ pub extern "C" fn ds_gpu(on: u32) {
         n.sis.gx.malla.activar(on != 0);
     }
 }
-/// Datos de la escena visible: 0 vértices, 1 lotes, 2 información, 3 texturas nuevas (tabla), 4 sus datos, 5 máscara del 3D.
+/// Datos de la escena visible: 0 vértices, 1 lotes, 2 información, 3 texturas nuevas (tabla), 4 sus datos, 5 máscara del 3D, 6 capa que se suma al 3D.
 #[no_mangle]
 pub extern "C" fn ds_gpu_ptr(que: u32) -> *const u8 {
     m().map(|n| {
@@ -137,6 +137,7 @@ pub extern "C" fn ds_gpu_ptr(que: u32) -> *const u8 {
             3 => g.tex_info.as_ptr() as *const u8,
             4 => g.tex_datos.as_ptr(),
             5 => g.mascara.as_ptr(),
+            6 => g.capa.as_ptr() as *const u8,
             _ => std::ptr::null(),
         }
     })

@@ -181,9 +181,10 @@ impl Sistema {
         let dispcnt = self.reg32(motor, 0);
         let modo_pantalla = if motor == 0 { (dispcnt >> 16) & 3 } else { (dispcnt >> 16) & 1 };
         let mut salida = [0xFFFF_FFFFu32; ANCHO];
+        let mut peso = [0u8; ANCHO];
         if dispcnt & 0x80 == 0 {
             match modo_pantalla {
-                1 => self.componer(motor, y, dispcnt, &mut salida),
+                1 => self.componer(motor, y, dispcnt, &mut salida, &mut peso),
                 2 if motor == 0 => {
                     let banco = ((dispcnt >> 18) & 3) as usize;
                     let base = banco * 0x20000 + y * ANCHO * 2;
@@ -211,11 +212,17 @@ impl Sistema {
             }
             _ => {}
         }
+        if motor == 0 && self.gx.malla.activa {
+            let queda = if matches!(mb >> 14, 1 | 2) { 16 - factor } else { 16 };
+            self.gx.malla.linea(y, &salida, &self.gx.fb[y * ANCHO..(y + 1) * ANCHO], &peso, queda);
+        }
         let destino = if motor == 0 { &mut self.video.a } else { &mut self.video.b };
         destino[y * ANCHO..(y + 1) * ANCHO].copy_from_slice(&salida);
     }
 
-    fn componer(&mut self, motor: usize, y: usize, dispcnt: u32, salida: &mut [u32; ANCHO]) {
+    /// `peso`: cuánto del color final de cada píxel viene del 3D (0..16). Solo se llena si la GPU dibuja la escena.
+    fn componer(&mut self, motor: usize, y: usize, dispcnt: u32, salida: &mut [u32; ANCHO], peso: &mut [u8; ANCHO]) {
+        let con_peso = motor == 0 && dispcnt & 0x108 == 0x108 && self.gx.malla.activa;
         let modo_bg = dispcnt & 7;
         let mut fondos: [[u32; ANCHO]; 4] = [[TRANSPARENTE; ANCHO]; 4];
         let mut prio = [0u8; 4];
@@ -283,6 +290,13 @@ impl Sistema {
                     }
                 }
             }
+            if con_peso {
+                for x in 0..ANCHO {
+                    if fondos[0][x] != TRANSPARENTE && salida[x] == fondos[0][x] {
+                        peso[x] = 16;
+                    }
+                }
+            }
             self.perf[6] += _tc.elapsed().as_nanos() as u64;
             return;
         }
@@ -340,13 +354,22 @@ impl Sistema {
                 }
             }
             let (mut c, capa) = sup[0];
+            let mut p3 = if capa == 1 { 16 } else { 0 };
             if wf & 0x20 != 0 && objetivo1 & capa != 0 {
                 match modo_efecto {
-                    1 if objetivo2 & sup[1].1 != 0 => c = mezcla_alfa(c, sup[1].0, eva, evb),
-                    2 => c = mezclar_brillo(c, evy, true),
-                    3 => c = mezclar_brillo(c, evy, false),
+                    1 if objetivo2 & sup[1].1 != 0 => {
+                        c = mezcla_alfa(c, sup[1].0, eva, evb);
+                        p3 = if capa == 1 { eva } else if sup[1].1 == 1 { evb } else { 0 };
+                    }
+                    2 | 3 => {
+                        c = mezclar_brillo(c, evy, modo_efecto == 2);
+                        p3 = p3 * (16 - evy) / 16;
+                    }
                     _ => {}
                 }
+            }
+            if con_peso {
+                peso[x] = p3 as u8;
             }
             salida[x] = c;
         }
