@@ -739,10 +739,18 @@ fn ampliar(src: &[u32], dst: &mut [u32], tresd: Option<(&[u32], &[u32])>) {
             };
             let o = y * 2 * w + x * 2;
             if es3d {
-                let h = tresd.unwrap().1;
+                let (fb, h) = tresd.unwrap();
                 for k in 0..4 {
                     let p = o + (k >> 1) * w + (k & 1);
-                    dst[p] = if h[p] != 0 { h[p] } else { c };
+                    dst[p] = if h[p] != 0 {
+                        h[p]
+                    } else {
+                        // Contorno del modelo: este subpíxel no lo cubre el 3D, así que asoma lo que hay detrás,
+                        // tomado del vecino de ese lado que no tiene 3D.
+                        let nx = y * an + if k & 1 == 0 { xl } else { xr };
+                        let ny = if k >> 1 == 0 { ya } else { yd } * an + x;
+                        if fb[nx] == 0 { src[nx] } else if fb[ny] == 0 { src[ny] } else { c }
+                    };
                 }
                 continue;
             }
@@ -759,6 +767,20 @@ fn ampliar(src: &[u32], dst: &mut [u32], tresd: Option<(&[u32], &[u32])>) {
             dst[o + 1] = q2;
             dst[o + w] = q3;
             dst[o + w + 1] = q4;
+            // Contorno por fuera: el píxel nativo quedó sin 3D, pero en alta definición el modelo de al lado
+            // alcanza a cubrir parte de él.
+            if let Some((fb, h)) = tresd {
+                let i = y * an + x;
+                let junto = |n: usize| fb[n] != 0 && fb[n] == src[n];
+                if fb[i] == 0 && (junto(y * an + xl) || junto(y * an + xr) || junto(ya * an + x) || junto(yd * an + x)) {
+                    for k in 1..4 {
+                        let p = o + (k >> 1) * w + (k & 1);
+                        if h[p] != 0 {
+                            dst[p] = h[p];
+                        }
+                    }
+                }
+            }
         }
     }
 }
