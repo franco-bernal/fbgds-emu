@@ -80,6 +80,7 @@ pub struct Sistema {
     pub sin_dibujo: bool,
     /// imagen del motor A en alta definición (solo con el 3D a escala > 1)
     pub hd_a: Vec<u32>,
+    pub hd_b: Vec<u32>,
     pub tex_slot: [u32; 4],
     pub tex_pal: [u32; 8],
     pub pag_arm7: [u32; 16],
@@ -183,6 +184,7 @@ impl Sistema {
             pal_sucia: true,
             sin_dibujo: false,
             hd_a: Vec::new(),
+            hd_b: Vec::new(),
             tex_slot: [u32::MAX; 4],
             tex_pal: [u32::MAX; 8],
             pag_arm7: [u32::MAX; 16],

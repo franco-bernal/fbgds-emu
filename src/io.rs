@@ -147,7 +147,7 @@ impl Sistema {
 
     /// Al empezar el VBlank se dibuja la escena que pidió el juego con SWAP_BUFFERS.
     pub fn gx_vblank(&mut self) {
-        if self.gx.esc > 1 && !self.sin_dibujo {
+        if (self.gx.esc > 1 || !self.hd_a.is_empty()) && !self.sin_dibujo {
             self.componer_hd();
         }
         if !self.gx.swap_listo {
@@ -171,27 +171,16 @@ impl Sistema {
         self.gx.restaurar_lista(guardada);
     }
 
-    /// Imagen del motor A a resolución ampliada: la ya compuesta (2D incluido) ampliada sin filtro, y donde la
-    /// capa que se ve es el 3D (el píxel coincide con el 3D nativo) se usa el 3D dibujado en alta definición.
+    /// Imágenes ampliadas ×2 de las dos pantallas: el 2D con suavizado de diagonales (EPX) y, si el 3D se dibuja en
+    /// alta definición, donde la capa visible del motor A es el 3D (el píxel coincide con el 3D nativo) se usa esa imagen.
     fn componer_hd(&mut self) {
-        let e = self.gx.esc;
-        let w = crate::gx::ANCHO * e;
-        if self.hd_a.len() != w * crate::gx::ALTO * e || self.gx.fbh.len() != self.hd_a.len() {
-            return;
+        let hd3d = self.gx.esc == 2 && self.gx.fbh.len() == 512 * 384;
+        let (fb, fbh) = (&self.gx.fb, &self.gx.fbh);
+        if self.hd_a.len() == 512 * 384 {
+            ampliar(&self.video.a, &mut self.hd_a, if hd3d { Some((fb, fbh)) } else { None });
         }
-        for y in 0..crate::gx::ALTO {
-            for x in 0..crate::gx::ANCHO {
-                let c = self.video.a[y * crate::gx::ANCHO + x];
-                let l = self.gx.fb[y * crate::gx::ANCHO + x];
-                let es3d = l != 0 && c == l;
-                for dy in 0..e {
-                    let o = (y * e + dy) * w + x * e;
-                    for dx in 0..e {
-                        let h = if es3d { self.gx.fbh[o + dx] } else { 0 };
-                        self.hd_a[o + dx] = if h != 0 { h } else { c };
-                    }
-                }
-            }
+        if self.hd_b.len() == 512 * 384 {
+            ampliar(&self.video.b, &mut self.hd_b, None);
         }
     }
 
@@ -731,6 +720,45 @@ impl Sistema {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Amplía una pantalla de 256×192 a 512×384 con EPX (suaviza las diagonales del arte de píxeles sin difuminar).
+/// `tresd` = (3D nativo, 3D en alta definición): donde la imagen coincide con el 3D nativo se usa el de alta definición.
+fn ampliar(src: &[u32], dst: &mut [u32], tresd: Option<(&[u32], &[u32])>) {
+    let (an, al, w) = (256usize, 192usize, 512usize);
+    for y in 0..al {
+        let (ya, yd) = (y.saturating_sub(1), (y + 1).min(al - 1));
+        for x in 0..an {
+            let c = src[y * an + x];
+            let (xl, xr) = (x.saturating_sub(1), (x + 1).min(an - 1));
+            let es3d = match tresd {
+                Some((fb, _)) => fb[y * an + x] != 0 && fb[y * an + x] == c,
+                None => false,
+            };
+            let o = y * 2 * w + x * 2;
+            if es3d {
+                let h = tresd.unwrap().1;
+                for k in 0..4 {
+                    let p = o + (k >> 1) * w + (k & 1);
+                    dst[p] = if h[p] != 0 { h[p] } else { c };
+                }
+                continue;
+            }
+            let a = src[ya * an + x];
+            let d = src[yd * an + x];
+            let l = src[y * an + xl];
+            let r = src[y * an + xr];
+            let (mut q1, mut q2, mut q3, mut q4) = (c, c, c, c);
+            if l == a && l != d && a != r { q1 = a; }
+            if a == r && a != l && r != d { q2 = r; }
+            if d == l && d != r && l != a { q3 = l; }
+            if r == d && r != a && d != l { q4 = d; }
+            dst[o] = q1;
+            dst[o + 1] = q2;
+            dst[o + w] = q3;
+            dst[o + w + 1] = q4;
         }
     }
 }

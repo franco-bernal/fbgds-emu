@@ -96,20 +96,27 @@ pub extern "C" fn ds_imagen_abajo() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn ds_hd(e: u32) {
     if let Some(n) = m() {
-        let e = (e as usize).clamp(1, 2);
-        n.sis.gx.fijar_escala(e);
-        n.sis.hd_a = if e > 1 { vec![0; 256 * 192 * e * e] } else { Vec::new() };
+        n.sis.gx.fijar_escala((e as usize).clamp(1, 2));
     }
 }
-/// Imagen en alta definición del motor A (o nulo si no está activa).
+/// Activa (1) o apaga (0) las imágenes ampliadas ×2 con suavizado de píxeles (512×384, una por pantalla).
 #[no_mangle]
-pub extern "C" fn ds_hd_imagen() -> *const u8 {
-    m().map(|n| if n.sis.hd_a.is_empty() { std::ptr::null() } else { n.sis.hd_a.as_ptr() as *const u8 }).unwrap_or(std::ptr::null())
+pub extern "C" fn ds_filtro(on: u32) {
+    if let Some(n) = m() {
+        let tam = if on != 0 { 512 * 384 } else { 0 };
+        n.sis.hd_a = vec![0; tam];
+        n.sis.hd_b = vec![0; tam];
+    }
 }
-/// 1 si el motor A es la pantalla de arriba.
+/// Imagen ampliada de la pantalla de arriba (1) o de abajo (0), o nulo si el filtro está apagado.
 #[no_mangle]
-pub extern "C" fn ds_hd_arriba() -> u32 {
-    m().map(|n| n.a_arriba() as u32).unwrap_or(1)
+pub extern "C" fn ds_filtro_imagen(arriba: u32) -> *const u8 {
+    m().map(|n| {
+        let a_arriba = n.a_arriba();
+        let v = if (arriba != 0) == a_arriba { &n.sis.hd_a } else { &n.sis.hd_b };
+        if v.is_empty() { std::ptr::null() } else { v.as_ptr() as *const u8 }
+    })
+    .unwrap_or(std::ptr::null())
 }
 #[no_mangle]
 pub extern "C" fn ds_ancho() -> u32 {
