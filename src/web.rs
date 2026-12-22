@@ -171,8 +171,45 @@ pub extern "C" fn ds_gpu_texturas_listas() {
 pub extern "C" fn ds_a_arriba() -> u32 {
     m().map(|n| n.a_arriba() as u32).unwrap_or(1)
 }
+// --- Estados guardados (estado.rs)
+static mut FOTO: Vec<u8> = Vec::new();
+
+/// Toma una foto de la consola y devuelve su largo; los bytes quedan en `ds_foto_ptr` hasta `ds_foto_soltar`.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_foto_tomar() -> usize {
+    unsafe {
+        FOTO = m().map(|n| n.guardar_estado()).unwrap_or_default();
+        FOTO.len()
+    }
+}
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_foto_ptr() -> *const u8 {
+    unsafe { FOTO.as_ptr() }
+}
+#[no_mangle]
+pub extern "C" fn ds_foto_soltar() {
+    unsafe { FOTO = Vec::new() }
+}
+/// Vuelve al estado copiado en `ds_reservar`. Devuelve 1 si se pudo; si no, el motivo queda en `ds_error` y el juego sigue igual.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn ds_foto_cargar() -> u32 {
+    unsafe {
+        let d = std::mem::take(&mut ENTRADA);
+        match m().map_or(Err("no hay un juego abierto"), |n| n.cargar_estado(&d)) {
+            Ok(()) => 1,
+            Err(e) => {
+                ERROR = e.as_bytes().to_vec();
+                0
+            }
+        }
+    }
+}
+
 // --- Generador de código (jit.rs). Entre cuadro y cuadro, el navegador pregunta `ds_jit_tabla()`; si no es 0: agranda la tabla hasta
-//     ahí si hace falta, llama a `ds_jit_armar()`, instancia los bytes de `ds_jit_modulo()` con { e: exports } y avisa con `ds_jit_listo()`.
+//     ahí si hace falta, llama a `ds_jit_armar()`, instancia los bytes de `ds_jit_modulo()` con { e: exports } y avisa con `ds_jit_listo(serie)`.
 /// Lo enciende o lo apaga (0). `libre` = largo actual de la tabla de funciones: desde ahí se agregan las nuevas.
 #[no_mangle]
 pub extern "C" fn ds_jit(on: u32, libre: u32) {
@@ -197,11 +234,16 @@ pub extern "C" fn ds_jit_armar() -> u32 {
 pub extern "C" fn ds_jit_modulo() -> *const u8 {
     m().map(|n| n.sis.jit.modulo.as_ptr()).unwrap_or(std::ptr::null())
 }
-/// El módulo ya está instanciado: sus trazas entran en uso.
+/// Número del módulo recién armado: hay que devolverlo en `ds_jit_listo`.
 #[no_mangle]
-pub extern "C" fn ds_jit_listo() {
+pub extern "C" fn ds_jit_serie() -> u32 {
+    m().map(|n| n.sis.jit.serie).unwrap_or(0)
+}
+/// El módulo `serie` ya está instanciado: sus trazas entran en uso.
+#[no_mangle]
+pub extern "C" fn ds_jit_listo(serie: u32) {
     if let Some(n) = m() {
-        n.sis.jit_listo();
+        n.sis.jit_listo(serie);
     }
 }
 /// Pausa (1) o retoma (0) el uso de lo traducido, sin descartarlo.

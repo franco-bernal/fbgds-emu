@@ -266,6 +266,17 @@ impl Sistema {
         self.jit_remapear();
     }
 
+    /// Después de cargar un estado: todo lo que se deduce de lo guardado.
+    pub fn rearmar(&mut self) {
+        self.remapear_vram();
+        self.tex_version = self.tex_version.wrapping_add(1);
+        self.pal_sucia = true;
+        self.audio.salida.clear();
+        self.gx.rearmar();
+        let (activo, libre) = (self.jit.activo, self.jit.libre);
+        self.jit_activar(activo, libre); // el código traducido era de otra memoria; esto también rearma el mapa
+    }
+
     pub fn pedir_irq(&mut self, proc: usize, bit: u32) {
         self.iff[proc] |= 1 << bit;
     }
@@ -766,3 +777,13 @@ impl Bus for Bus7<'_> {
         crate::bios::llamar(self, cpu, n, false, 0x0380_FFF8, 0)
     }
 }
+
+crate::campos!(Temporizador { contador, recarga, control, resto });
+crate::campos!(Dma { origen, destino, cuenta, control, origen_int, destino_int, cuenta_int });
+crate::campos!(Sistema {
+    ram, wram, wram7, itcm, dtcm, vram, pal, oam, io9, io7, audio, cp15_control, dtcm_base, dtcm_activa, itcm_activa, itcm_tam, dtcm_reg,
+    itcm_reg, wramcnt, vramcnt, gx, escr, ime, ie, iff, vcount, dispstat, teclas, extkeyin, tactil, ipc_sync, fifo, fifo_cnt, fifo_ultimo,
+    timers, dma, rom_cnt, cart_cmd, cart_buf, cart_dir, cart_resto, div_cnt, div_num, div_den, div_res, div_rem, sqrt_cnt, sqrt_param,
+    sqrt_res, powcnt1, ciclos_bus, hblank_flag, halt7, cart_cuenta, guardado, aux_dato, flash_wel, spi_cmd, rtc, vblank_flag, spi_estado,
+    spi_cuenta, spi_dir, spi_salida, spi_valor, video,
+});

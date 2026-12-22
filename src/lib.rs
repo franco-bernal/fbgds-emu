@@ -2,6 +2,8 @@
 //! Etapa 1: los dos procesadores (ARM9 = ARMv5TE y ARM7 = ARMv4T) con un bus abstracto.
 
 pub mod bus;
+#[macro_use]
+pub mod estado;
 mod backup;
 pub mod audio;
 mod bios;
@@ -87,3 +89,5 @@ impl Reloj {
     #[inline(always)]
     pub fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
 }
+
+campos!(Cpu { r, cpsr, spsr, sp_banco, lr_banco, fiq_r, usr_r, esperando, detenido, pausa });

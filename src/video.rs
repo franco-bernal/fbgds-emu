@@ -779,3 +779,5 @@ fn mezcla_alfa(a: u32, b: u32, eva: u32, evb: u32) -> u32 {
     let canal = |s: u32| -> u32 { (((a >> s) & 0xFF) * eva + ((b >> s) & 0xFF) * evb) / 16 };
     0xFF00_0000 | canal(16).min(255) << 16 | canal(8).min(255) << 8 | canal(0).min(255)
 }
+
+crate::campos!(Video { ref_x, ref_y });

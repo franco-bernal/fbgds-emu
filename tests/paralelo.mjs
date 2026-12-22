@@ -51,7 +51,7 @@ for (let f = 0; f < +cuadros; f++) {
 	}
 	if (enCamino && f >= enCamino.llega) {
 		await WebAssembly.instantiate(enCamino.bytes, { e: b });
-		b.ds_jit_listo();
+		b.ds_jit_listo(enCamino.serie);
 		enCamino = null;
 	}
 	const hasta = b.ds_jit_tabla();
@@ -59,7 +59,7 @@ for (let f = 0; f < +cuadros; f++) {
 		if (enCamino) throw new Error("El motor pidió otro módulo sin esperar el anterior");
 		if (tabla.length < hasta) tabla.grow(Math.max(8192, hasta - tabla.length));
 		const largo = b.ds_jit_armar();
-		enCamino = { llega: f + (modulos++ % (+atraso + 1)), bytes: new Uint8Array(b.memory.buffer, b.ds_jit_modulo(), largo).slice() };
+		enCamino = { serie: b.ds_jit_serie(), llega: f + (modulos++ % (+atraso + 1)), bytes: new Uint8Array(b.memory.buffer, b.ds_jit_modulo(), largo).slice() };
 	}
 }
 console.log(`Iguales en ${cuadros} cuadros. Trazas en uso: ${b.ds_jit_hechas()}. Interpretado ${(ms[0] / cuadros).toFixed(2)} ms, generado ${(ms[1] / cuadros).toFixed(2)} ms por cuadro.`);

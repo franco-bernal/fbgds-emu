@@ -22,6 +22,7 @@ Motor de Nintendo DS escrito desde cero en Rust, sin dependencias, pensado para 
 | `gx.rs` | Geometría 3D y dibujo por software |
 | `malla.rs` | Exporta la escena 3D para que la dibuje la GPU |
 | `audio.rs`, `bios.rs`, `boot.rs` | Sonido, BIOS de alto nivel y arranque |
+| `estado.rs` | Estados guardados: cada campo va con su nombre, así sobreviven a las versiones nuevas |
 | `web.rs` | Interfaz para el navegador |
 
 Con la GPU activa (`ds_gpu`), el motor entrega la geometría, las texturas y qué parte de la pantalla es 3D, y no dibuja ese 3D: lo hace el navegador a
@@ -36,10 +37,11 @@ WebAssembly con los tramos más usados y el navegador los compila; si el juego s
 cargo test
 cargo build --release --target wasm32-unknown-unknown
 node tests/paralelo.mjs juego.nds     # intérprete y generador de código en paralelo, comparando todo
+node tests/estados.mjs juego.nds      # guarda, carga en otra consola y comprueba que sigan iguales
 ```
 
 No incluye juegos ni BIOS.
 
 ## Estado
 
-En pruebas. Faltan los estados guardados, la ventana de objetos y verificar más juegos.
+En pruebas. Faltan la ventana de objetos y verificar más juegos.

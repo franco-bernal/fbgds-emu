@@ -256,3 +256,6 @@ impl Sistema {
         }
     }
 }
+
+crate::campos!(Canal { activo, dir, pos, inicio_bucle, total, frac, actual, previo, pred, indice, pred_bucle, indice_bucle, lfsr, fase });
+crate::campos!(Audio { canales, acumulado });

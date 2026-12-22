@@ -85,7 +85,7 @@ pub struct Sv {
 }
 
 /// Polígono de la escena; sus vértices están seguidos en `Lista::v`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Poligono {
     pub ini: u32,
     pub n: u32,
@@ -871,6 +871,16 @@ impl Gx {
         self.lista.vaciar();
     }
 
+    /// Después de cargar un estado: la última escena se vuelve a dibujar, por si el juego no manda otra enseguida.
+    pub fn rearmar(&mut self) {
+        self.clip_sucia = true;
+        self.cache_pal.clear();
+        if !self.swap_listo {
+            std::mem::swap(&mut self.lista_swap, &mut self.retenida);
+            self.swap_listo = true;
+        }
+    }
+
     /// SWAP_BUFFERS: la escena queda a la espera; se dibuja en el siguiente VBlank (como en la consola).
     pub fn tomar_swap(&mut self) {
         // se intercambian para reutilizar la memoria ya reservada
@@ -1149,7 +1159,8 @@ impl Gx {
                 }
             }
         }
-        self.lista.vaciar();
+        self.retenida = lista; // por si hay que volver a dibujarla
+        self.regs_retenidos = (disp3dcnt, clear_color);
         if con_bordes {
             self.pasada_bordes(disp3dcnt & 0x20 != 0, disp3dcnt & 0x10 != 0);
         }
@@ -1708,3 +1719,13 @@ fn ajustar(u: i32, tam: i32, repetir: bool, espejo: bool) -> i32 {
         u.clamp(0, tam - 1)
     }
 }
+
+crate::campos!(Cv { x, y, z, w, r, g, b, s, t, n });
+crate::campos!(Sv { x, y, z, iw, r, g, b, s, t, n });
+crate::campos!(Poligono { ini, n, attr, tex, pal });
+crate::campos!(Lista { p, v });
+crate::campos!(Gx {
+    cmds, ncmd, icmd, params, dir_params, dir_cmd, modo, proy, pos, vec, tex, pila_proy, pila_pos, pila_tex, sp, color, nrm, luz_ppal, s, t,
+    attr_pend, attr, tex_param, pal_base, viewport, dif, amb, spe, emi, luz_dir, luz_col, brillo, brillo_usa, tipo, en_begin, vx, cola, n_verts,
+    lista, lista_swap, swap_listo, caja_ok, swap_pendiente, swap_param, retenida,
+});

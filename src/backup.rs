@@ -141,3 +141,5 @@ mod pruebas {
         assert_eq!(Flash::para_juego(b"AMCP").datos.len(), 0x4_0000);
     }
 }
+
+crate::campos!(Flash { datos, cmd, paso, dir, wel, sucio, nd, eeprom });

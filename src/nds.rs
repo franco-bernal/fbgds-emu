@@ -225,3 +225,5 @@ impl Nds {
     pub const ANCHO: usize = ANCHO;
     pub const ALTO: usize = ALTO;
 }
+
+crate::campos!(Nds { c9, c7, powcnt_cuadro, sis });

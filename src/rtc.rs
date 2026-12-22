@@ -135,3 +135,5 @@ impl Sistema {
         r.puerto = v & 0x7F;
     }
 }
+
+crate::campos!(Rtc { puerto, cs, clk, bits, acum, pos, reg, lectura, salida, n_salida, bit_salida, out_bit, status1, status2 });

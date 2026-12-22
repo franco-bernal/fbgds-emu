@@ -84,8 +84,9 @@ pub struct Jit {
     pagina_de: HashMap<usize, u16>,
     /// por procesador y página del mapa: página de código + 1, o 0
     pub codigo_en: [Vec<u16>; 2],
-    /// hay un módulo compilándose en el navegador, con estas trazas
+    /// hay un módulo compilándose en el navegador, con estas trazas; `serie` lo identifica
     compilando: bool,
+    pub serie: u32,
     en_camino: Vec<u32>,
     pub modulo: Vec<u8>,
     pub hechas: u32,
@@ -93,7 +94,7 @@ pub struct Jit {
     cuadros: u32,
     desde_tanda: u32,
     /// primera posición libre de la tabla de funciones
-    libre: u32,
+    pub libre: u32,
 }
 
 #[inline(always)]
@@ -177,8 +178,10 @@ impl Jit {
 impl Sistema {
     /// `libre`: primera posición de la tabla de funciones que se puede usar.
     pub fn jit_activar(&mut self, si: bool, libre: u32) {
+        let serie = self.jit.serie;
         self.jit = Jit::nuevo();
         self.jit.libre = libre;
+        self.jit.serie = serie;
         self.jit.activo = si;
         if si {
             self.jit.entradas = [vec![VACIA; ENTRADAS], vec![VACIA; ENTRADAS]];
@@ -298,11 +301,16 @@ impl Sistema {
             }
         }
         self.jit.compilando = true;
+        self.jit.serie += 1;
         self.jit.modulo = modulo(base, &accesos, &cuerpos);
     }
 
     /// El navegador terminó de compilar: las trazas que siguen vigentes entran en uso.
-    pub fn jit_listo(&mut self) {
+    /// Un módulo pedido antes de cargar un estado o de reiniciar llega tarde y se ignora.
+    pub fn jit_listo(&mut self, serie: u32) {
+        if serie != self.jit.serie || !self.jit.compilando {
+            return;
+        }
         self.jit.compilando = false;
         for id in std::mem::take(&mut self.jit.en_camino) {
             let t = &mut self.jit.trazas[id as usize];
