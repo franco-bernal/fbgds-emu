@@ -98,20 +98,9 @@ pub fn llamar<B: Bus>(b: &mut B, c: &mut Cpu, n: u8, es9: bool, flags_irq: u32, 
         }
         0x0E => {
             let (mut crc, mut dir, len) = (c.r[0] as u16, c.r[1], c.r[2]);
-            let tabla = [0xC0C1u16, 0xC181, 0xC301, 0xC601, 0xCC01, 0xD801, 0xF001, 0xA001];
             for _ in 0..len / 2 {
-                let w = b.leer16(dir);
+                crc = crate::boot::crc16(&b.leer16(dir).to_le_bytes(), crc);
                 dir = dir.wrapping_add(2);
-                for by in [w as u8, (w >> 8) as u8] {
-                    crc ^= by as u16;
-                    for j in 0..8 {
-                        let carry = crc & 1 != 0;
-                        crc >>= 1;
-                        if carry {
-                            crc ^= tabla[j] << (7 - j as u16);
-                        }
-                    }
-                }
             }
             c.r[0] = crc as u32;
             true

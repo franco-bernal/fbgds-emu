@@ -27,20 +27,9 @@ fn ajustes_usuario() -> [u8; 0x100] {
     a
 }
 
+/// CRC-16 de la consola (polinomio 0xA001). Varios juegos lo calculan por su cuenta y lo comparan, así que tiene que ser el estándar.
 pub fn crc16(datos: &[u8], inicial: u16) -> u16 {
-    let tabla = [0xC0C1u16, 0xC181, 0xC301, 0xC601, 0xCC01, 0xD801, 0xF001, 0xA001];
-    let mut crc = inicial;
-    for &b in datos {
-        crc ^= b as u16;
-        for j in 0..8 {
-            let c = crc & 1 != 0;
-            crc >>= 1;
-            if c {
-                crc ^= (tabla[j] as u32 as u16) << (7 - j as u16);
-            }
-        }
-    }
-    crc
+    datos.iter().fold(inicial, |crc, &b| (0..8).fold(crc ^ b as u16, |c, _| if c & 1 != 0 { c >> 1 ^ 0xA001 } else { c >> 1 }))
 }
 
 /// Contenido inicial de la memoria flash del firmware (256 KB): cabecera mínima y dos copias de los ajustes de usuario.
@@ -183,4 +172,13 @@ pub fn arrancar(sis: &mut Sistema, c9: &mut Cpu, c7: &mut Cpu, rom: Vec<u8>) -> 
     // cache de instrucciones/datos activadas por defecto en el ARM9 de un juego: lo decide el propio juego vía CP15.
     sis.powcnt1 = 0x820F;
     Ok(())
+}
+
+#[cfg(test)]
+mod pruebas {
+    #[test]
+    fn el_crc_es_el_estandar() {
+        // valor de comprobación publicado del CRC-16/MODBUS
+        assert_eq!(super::crc16(b"123456789", 0xFFFF), 0x4B37);
+    }
 }
