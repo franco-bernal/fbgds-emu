@@ -344,6 +344,9 @@ pub extern "C" fn ds_guardado_largo() -> usize {
 pub extern "C" fn ds_guardado_cargar(n: usize) {
     if let Some(m) = m() {
         let origen = unsafe { &ENTRADA };
+        if n > m.sis.guardado.datos.len() {
+            m.sis.guardado.ampliar_eeprom();
+        }
         let k = n.min(origen.len()).min(m.sis.guardado.datos.len());
         m.sis.guardado.datos[..k].copy_from_slice(&origen[..k]);
     }

@@ -1,7 +1,9 @@
-//! Memoria de guardado del cartucho (AUXSPI): flash serie de 256 KB.
+//! Memoria de guardado del cartucho (AUXSPI): EEPROM de 8 o 64 KB, o flash de 256 o 512 KB, según el juego.
 
 /// Códigos de juego con flash de 512 KB (Pokémon Diamante, Perla, Platino, Oro HeartGold, Plata SoulSilver, Negro/Blanco y 2).
 const CON_FLASH_512K: [&[u8]; 9] = [b"ADA", b"APA", b"CPU", b"IPK", b"IPG", b"IRB", b"IRA", b"IRE", b"IRD"];
+
+const EEPROM_GRANDE: usize = 0x1_0000;
 
 pub struct Flash {
     pub datos: Vec<u8>,
@@ -21,7 +23,7 @@ impl Flash {
     }
 
     /// Elige el tipo de chip según el código del juego (cabecera, 4 letras).
-    /// Mario Kart DS usa flash de 256 KB; para los demás se supone una EEPROM de 64 Kbit (8 KB).
+    /// Mario Kart DS usa flash de 256 KB; para los demás se supone una EEPROM de 8 KB, que crece a 64 KB si el juego la necesita.
     pub fn para_juego(codigo: &[u8]) -> Self {
         let mut f = Self::nuevo();
         if CON_FLASH_512K.iter().any(|c| codigo.starts_with(c)) {
@@ -34,9 +36,16 @@ impl Flash {
         f
     }
 
+    /// La EEPROM de 64 KB habla igual que la de 8 KB: se distinguen porque el juego pide direcciones más altas.
+    pub fn ampliar_eeprom(&mut self) {
+        if self.eeprom && self.datos.len() < EEPROM_GRANDE {
+            self.datos.resize(EEPROM_GRANDE, 0xFF);
+        }
+    }
+
     /// Procesa un byte del bus. `mantener`: el chip sigue seleccionado tras este byte.
     pub fn transferir(&mut self, b: u8, mantener: bool) -> u8 {
-        let mask = self.datos.len() as u32 - 1;
+        let mut mask = self.datos.len() as u32 - 1;
         let mut sal = 0u8;
         if self.paso == 0 {
             self.cmd = b;
@@ -57,6 +66,10 @@ impl Flash {
                     if self.paso <= self.nd {
                         self.dir = (self.dir << 8) | b as u32;
                         if self.paso == self.nd {
+                            if self.dir > mask {
+                                self.ampliar_eeprom();
+                                mask = self.datos.len() as u32 - 1;
+                            }
                             self.dir &= mask;
                             match self.cmd {
                                 0xDB if self.wel => self.borrar(self.dir & !0xFF, 0x100),
@@ -74,7 +87,9 @@ impl Flash {
                             0x02 if self.wel => {
                                 if self.eeprom { self.datos[self.dir as usize] = b; } else { self.datos[self.dir as usize] &= b; }
                                 self.sucio = true;
-                                self.dir = if self.eeprom { (self.dir & !0x1F) | ((self.dir + 1) & 0x1F) } else { (self.dir & !0xFF) | ((self.dir + 1) & 0xFF) };
+                                // al llegar al final de la página se vuelve a su comienzo
+                                let pagina = if !self.eeprom { 0xFF } else if self.datos.len() < EEPROM_GRANDE { 0x1F } else { 0x7F };
+                                self.dir = (self.dir & !pagina) | ((self.dir + 1) & pagina);
                             }
                             0x0A if self.wel => {
                                 if self.paso == self.nd + 1 {
@@ -133,6 +148,19 @@ mod pruebas {
         let r = orden(&mut f, &[0x03, 0x07, 0xFF, 0x00, 0, 0, 0]);
         assert_eq!(&r[4..], &[0x11, 0x22, 0x33]);
         assert!(f.sucio);
+    }
+
+    #[test]
+    fn la_eeprom_crece_a_64k_si_el_juego_pide_direcciones_altas() {
+        let mut f = Flash::para_juego(b"AB3P");
+        orden(&mut f, &[0x06]);
+        orden(&mut f, &[0x02, 0x00, 0x00, 0x11]);
+        assert_eq!(f.datos.len(), 0x2000);
+        orden(&mut f, &[0x06]);
+        // escribe en la segunda copia, cruzando el final de una página de 128 bytes
+        orden(&mut f, &[0x02, 0x80, 0x7F, 0x22, 0x33]);
+        assert_eq!(f.datos.len(), 0x1_0000);
+        assert_eq!((f.datos[0], f.datos[0x807F], f.datos[0x8000]), (0x11, 0x22, 0x33));
     }
 
     #[test]
